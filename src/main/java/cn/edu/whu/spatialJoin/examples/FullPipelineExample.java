@@ -105,6 +105,15 @@ public final class FullPipelineExample {
     SpatialJoinOptions options = new SpatialJoinOptions(false);
     applyStableExecutionProfile(options);
     overlayExplicitOptions(options, parsed, args);
+    if (options.contains("operation") || options.contains("partition-strategy")) {
+      Set<String> explicit = explicitOptionNames(args);
+      if (!explicit.contains(SpatialJoinConstants.Operator.JOIN_SIMPLIFICATION_THRESHOLD))
+        options.set(SpatialJoinConstants.Operator.JOIN_SIMPLIFICATION_THRESHOLD, 1024);
+      if (options.contains("split-threshold"))
+        options.set(SpatialJoinConstants.Operator.JOIN_SIMPLIFICATION_THRESHOLD, options.getString("split-threshold"));
+      if (!explicit.contains("partition-size") && explicit.contains(SpatialJoinConstants.LAHilbert.PARTITION_BYTES))
+        options.set("partition-size", parsed.getString(SpatialJoinConstants.LAHilbert.PARTITION_BYTES));
+    }
     copyAlias(options, "left", SpatialJoinConstants.Operator.LEFT_INPUT_PATH, false);
     copyAlias(options, "right", SpatialJoinConstants.Operator.RIGHT_INPUT_PATH, false);
     copyAlias(options, "left-format", SpatialJoinConstants.Operator.LEFT_INPUT_FORMAT, true);
@@ -215,6 +224,10 @@ public final class FullPipelineExample {
     String requested = options.getString(SpatialJoinConstants.Execution.WORKING_SET_MODE, "auto");
     if (!"auto".equalsIgnoreCase(requested))
       return;
+    if (options.contains("operation") || options.contains("partition-strategy")) {
+      options.set(SpatialJoinConstants.Execution.WORKING_SET_MODE, "disk-hybrid");
+      return;
+    }
     long inputBytes = saturatedAdd(
         estimateInputPathBytes(options.getString(SpatialJoinConstants.Operator.LEFT_INPUT_PATH, "")),
         estimateInputPathBytes(options.getString(SpatialJoinConstants.Operator.RIGHT_INPUT_PATH, "")));
@@ -276,16 +289,19 @@ public final class FullPipelineExample {
   }
 
   private static void printExecutionProfile(SpatialJoinOptions options) {
+    boolean engineering = options.contains("operation") || options.contains("partition-strategy");
     System.out.println("Execution profile:");
     System.out.println("  partitionThreshold       : " + options.getString(SpatialJoinConstants.LAHilbert.PARTITION_BYTES));
-    System.out.println("  partitionSafetyFraction  : " + options.getString(SpatialJoinConstants.LAHilbert.SAFETY_FRACTION));
-    System.out.println("  prePartitionSplit        : " + options.getString(SpatialJoinConstants.Operator.JOIN_PRE_PARTITION_SPLIT_ENABLED)
-        + " (threshold=" + options.getString(SpatialJoinConstants.Operator.JOIN_SIMPLIFICATION_THRESHOLD)
-        + ", maxFragments=" + options.getString(SpatialJoinConstants.Operator.JOIN_PRE_PARTITION_SPLIT_MAX_FRAGMENTS)
-        + ", maxDepth=" + options.getString(SpatialJoinConstants.Operator.JOIN_PRE_PARTITION_SPLIT_MAX_DEPTH) + ")");
+    if (!engineering) {
+      System.out.println("  partitionSafetyFraction  : " + options.getString(SpatialJoinConstants.LAHilbert.SAFETY_FRACTION));
+      System.out.println("  prePartitionSplit        : " + options.getString(SpatialJoinConstants.Operator.JOIN_PRE_PARTITION_SPLIT_ENABLED)
+          + " (threshold=" + options.getString(SpatialJoinConstants.Operator.JOIN_SIMPLIFICATION_THRESHOLD)
+          + ", maxFragments=" + options.getString(SpatialJoinConstants.Operator.JOIN_PRE_PARTITION_SPLIT_MAX_FRAGMENTS)
+          + ", maxDepth=" + options.getString(SpatialJoinConstants.Operator.JOIN_PRE_PARTITION_SPLIT_MAX_DEPTH) + ")");
+      System.out.println("  refinementStrategy       : " + options.getString(SpatialJoinConstants.LAHilbert.REFINE_STRATEGY));
+    }
     System.out.println("  partitionIntensity       : " + options.getString(SpatialJoinConstants.Execution.PARTITION_INTENSITY_MODE)
         + " (alpha=" + options.getString(SpatialJoinConstants.Execution.PARTITION_INTENSITY_CI_ALPHA) + ")");
-    System.out.println("  refinementStrategy       : " + options.getString(SpatialJoinConstants.LAHilbert.REFINE_STRATEGY));
     System.out.println("  sharedRefinementMaxDepth : " + options.getString(SpatialJoinConstants.LAHilbert.MAX_REFINEMENT_DEPTH));
     System.out.println("  maxPartitionsPerJob      : " + options.getString(SpatialJoinConstants.Execution.MAX_PARTITIONS_PER_JOB));
     System.out.println("  jobMemoryBudgetRatio     : " + options.getString(SpatialJoinConstants.Execution.JOB_MEMORY_BUDGET_RATIO));
@@ -330,7 +346,8 @@ public final class FullPipelineExample {
     System.out.println("  right feature count  : " + result.getRightCount());
     System.out.println("  effective partitions : " + result.getEffectivePartitionCount());
     System.out.println("  planned jobs         : " + result.getPlannedJobCount());
-    System.out.println("  matched pairs        : " + result.getMatchCount());
+    System.out.println(("intersects".equals(result.getPredicate()) ? "  matched pairs        : " :
+        "  result rows          : ") + result.getMatchCount());
   }
 
   private static void printUsage() {
@@ -342,6 +359,11 @@ public final class FullPipelineExample {
     System.out.println("  --partition-size=<32m|128m|1g>          Stable default: 128m");
     System.out.println("  --working-set=<auto|memory|disk-hybrid> Stable default: auto");
     System.out.println("  --execution-mode=<concurrent|sequential>");
+    System.out.println("  --operation=<intersects|intersection|difference|symmetric-difference>");
+    System.out.println("  difference computes left minus right for each intersecting fragment pair.");
+    System.out.println("  --partition-strategy=<quadtree|kdtree|rtree|lahilbert> --initial-order-base=<2|4>");
+    System.out.println("  --split-mode=<before|during|both|off> --split-threshold=1024 --compute-split-threshold=512");
+    System.out.println("  --output-path=<path|schema.table> --output-format=<parquet|postgis> --left-id=id --right-id=id");
     System.out.println("  --thread-pool-size=<number> --max-concurrent-jobs=<number>");
     System.out.println("Any underlying sj.*, lahilbert.*, pcriterion, or spark.* option can also be supplied.");
   }

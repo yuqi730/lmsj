@@ -5,7 +5,10 @@ workloads whose complete intermediate state cannot safely remain in executor
 memory. It builds memory-aware spatial partitions, groups them into bounded jobs,
 and executes partition-local joins with configurable concurrency.
 
-## Processing pipeline
+Use the [engineering overlay guide](#engineering-overlays) for geometry
+results, workload-based refinement and repeatable Parquet or PostGIS writes.
+
+## Default count pipeline
 
 The full execution path is:
 
@@ -33,6 +36,7 @@ reloads only the partitions required by each job.
 | `cost` | Partition load, cost, and complexity profiles used during job planning. |
 | `execution` | Capacity-first dynamic-programming job grouping, queue planning, bounded dispatch, and per-job execution results. |
 | `operator` | Public read, partition, and full spatial-join pipeline APIs. |
+| `io` | Distributed Parquet and PostGIS writers and the `OverlaySink` extension point. |
 | `geom` / `geom.util` | Geometry-backed feature types, envelopes, binary geometry metadata, readers, and writers. |
 | `io.reader` | CSV/WKT, GeoJSON, and Shapefile input support. |
 | `index` | Global-index construction and partition-criterion handling. |
@@ -142,7 +146,7 @@ Every worker must be able to access the input paths. Use HDFS or another shared
 filesystem for cluster runs; a driver-local path is generally not visible to
 remote workers.
 
-### Script parameters
+### Script parameters for the stable count profile
 
 | Parameter | Default | Purpose |
 | --- | --- | --- |
@@ -210,6 +214,215 @@ Supported advanced namespaces include `sj.*`, `lahilbert.*`, `pcriterion`, and
 `spark.*`. Named parameters take care of the most common settings; advanced
 options are intended for algorithm and resource tuning.
 
+## Engineering overlays
+
+Supply `-Operation` or `-PartitionStrategy` to select the engineering pipeline.
+The PowerShell script also selects it when you pass a new grid, split-mode,
+ID or output option. With none of these options, the [stable count
+profile](#stable-execution-profile) keeps its original defaults.
+
+### Write distributed WKB and Parquet
+
+After building the JAR, run this example from the project root. Both CSV files
+use tab-separated columns named `id` and `geometry` with WKT in the latter.
+Choose an unused output directory and give each input snapshot a namespace.
+
+```powershell
+$overlay = @{
+    LeftPath = 'D:\data\parcels.csv'
+    RightPath = 'D:\data\zones.csv'
+    Format = 'wkt(geometry)'
+    SkipHeader = $true
+    LeftId = 'id'
+    RightId = 'id'
+    ResultNamespace = 'parcels-zones-v1'
+    Operation = 'Intersection'
+    PartitionStrategy = 'Quadtree'
+    PartitionThreshold = '256m'
+    InitialOrderBase = 2
+    SplitMode = 'both'
+    SplitThreshold = 2048
+    ComputeSplitThreshold = 1024
+}
+.\scripts\run_full_pipeline.ps1 @overlay -OutputPath 'D:\results\batch01'
+```
+
+For standalone execution, add `-Mode Standalone -Master spark://master:7077`
+and use paths accessible to all workers for both inputs and outputs.
+
+| Operation | Result |
+| --- | --- |
+| `Intersects` | Count distinct matching source pairs. Omit the output path. |
+| `Intersection` | One intersection per matching fragment pair. An unsplit feature is a single input geometry. |
+| `Difference` | Left fragment minus right fragment for each intersecting pair. |
+| `Symmetric-Difference` | Symmetric difference of each intersecting fragment pair. |
+
+Each scheduled job runs the plane sweep and applies the selected JTS
+operation to the two pieces. The output stage deduplicates spatial copies
+and attaches both original feature IDs and attributes. Use `-SplitMode off`
+to compute on intact geometry pairs. Clipping can introduce small coordinate
+changes and alter the dimension of a contact.
+
+To run pairwise difference with the same inputs as above, set the operation
+and choose a fresh output directory.
+
+```powershell
+$difference = $overlay.Clone()
+$difference.Operation = 'Difference'
+.\scripts\run_full_pipeline.ps1 @difference -OutputPath 'D:\results\difference01'
+```
+
+If A intersects B1 and B2, the job computes A minus B1 and A minus B2
+independently. The two results can overlap, including when B1 and B2
+are fragments of the same feature. Preserve both rows. Unmatched pieces
+produce no rows. A boundary-only contact can leave the left geometry intact.
+Both difference operations check exact intersection first, so disjoint
+geometries with overlapping bounding boxes never produce a difference row.
+
+By default empty results are dropped. `-KeepEmptyGeometry` retains empty
+differences such as a fully covered left piece, and empty intersections
+from bounding-box candidates. The default `-OutputDimension -1` keeps all dimensions. Values
+`0`, `1` and `2` select points, lines and polygons respectively.
+Use a common CRS for both inputs. Mixed SRIDs are rejected. `-Srid` sets the
+output label only and leaves coordinates unchanged.
+
+`Union` and `Dissolve-Union` are reserved for future work. New pairwise
+operations can be registered in `OverlayConfig.pairOperations`.
+
+### Partitioning and geometry splitting
+
+| Option | Engineering behavior |
+| --- | --- |
+| `-PartitionThreshold` | Defaults to `128m`. Accepts positive sizes such as `256m`. Job and dispatch budgets cap the effective limit shown at startup. |
+| `-InitialOrderBase` | Defaults to `2` for a finer grid. Select `4` to start with fewer cells. |
+| `-InitialOrder` | `auto` uses the ceiling of the base-2 or base-4 logarithm of the estimated number of partitions. Order n gives a 2ⁿ by 2ⁿ grid. Set `0` to start with one cell. |
+| `-MaxInitialOrder`, `-MaxInitialCells` | Default initial caps of `8` and `65536`. Refinement continues for overloaded cells. |
+| `-PartitionStrategy` | `Quadtree` divides cells equally. `KDTree` estimates a load median on the longer axis. `RTree` indexes left groups by their actual extents in a packed STR tree. Engineering `LAHilbert` uses axis refinement and orders accepted cells by Hilbert position within each level. |
+| `-SplitMode` | `before` (default) splits before partitioning. `during` splits inside the assigned task before scanning. `both` runs both stages. `off` disables geometry splitting. |
+| `-SplitThreshold`, `-ComputeSplitThreshold` | The first defaults to 1024 vertices. The second inherits it unless supplied. Use a lower second threshold to refine complex pieces locally. |
+| `-PrePartitionSplitMaxDepth`, `-PrePartitionSplitMaxFragments` | Limit each split invocation to depth 8 and 512 fragments by default. |
+| `-WorkingSetMode` | `auto` and `disk-hybrid` persist distributed intermediates on Spark local disks. `memory` uses serialized memory with disk spill. |
+
+Quadtree, KDTree, RTree and LAHilbert use the same rule after initial routing.
+An effective cell splits only when its combined left and right estimated load
+exceeds the effective byte threshold. Equality fits. Every routed copy counts
+its WKB length, estimated geometry heap and 96 bytes of record overhead.
+Feature counts contribute to CI scoring. The R-tree directory fanout controls
+lookups only. Neither sets a limit on the number of features in a leaf.
+The driver checks the final profiles and reports `maxLeafBytes` and
+`thresholdBytes` before job planning. Use `-InitialOrder 0` to start at one
+cell when inspecting recursive splits.
+
+The Java `KDTreePartitioner` and `STRPartitioner` also default to
+`adaptive-load`. They sum the supplied feature load estimates. For coordinate
+samples alone they distribute the summary size across samples, using raw
+coordinate bytes when the size is unknown. The legacy `fixed-count` and
+`adaptive-count` options require explicit selection through the Java API.
+The engineering pipeline always checks the combined load after routing.
+
+If a spatial split stops reducing load or reaches `-SharedMaxRefinementDepth`,
+LMSJ subdivides by object or fragment ID. A single oversized pair requires
+pre-splitting or a larger budget. Allow extra executor memory for local splits,
+JTS operations and output aggregation. The threshold bounds estimated input load.
+
+The engineering pipeline uses the same `ci-hybrid` score, default alpha of
+`0.6`, capacity-first dynamic programming and resource-aware dispatch as the
+stable profile. It uses observed vertex counts and CIB candidate estimates
+without fitting coefficients. The driver plans from cell summaries while
+executors retain geometry data.
+
+### Deduplicate files and database rows
+
+LMSJ deduplicates spatial copies of each fragment pair across jobs. The
+namespace defaults to the two input paths. Parquet and PostGIS use the
+same identifiers.
+
+| Column | Meaning |
+| --- | --- |
+| `left_id`, `right_id` | Original feature keys, with the original attributes in `left_attrs` and `right_attrs`. |
+| `source_pair_id` | SHA-256 of namespace, operation, SRID, output dimension and both original IDs. All pieces of one source pair share this value. |
+| `left_fragment_id`, `right_fragment_id` | Local identifiers within each original feature, formatted as `before.during`. Child ordinals start at 1. A zero denotes an intact stage, e.g. `2.0` or `0.3`. An unsplit side has a null identifier. |
+| `result_id` | Unique row key. Fragment rows also hash the split settings and both fragment IDs. Unsplit pairs use the source pair key directly. |
+
+For example, 49 nonempty fragment results from one source pair yield 49
+rows with one `source_pair_id` and 49 distinct `result_id` values. Group by
+`source_pair_id` to trace the fragments. Combining pairwise differences can
+retain areas removed by another pair. Each row answers a separate subtraction.
+
+For repeatable writes, supply **both** `-LeftId` and `-RightId` from the first
+run. Keys must be nonblank and unique within their own layer. Without these
+fields generated IDs are local to a run. PostGIS and incremental Parquet writes
+require explicit keys. Change `-ResultNamespace` when input geometry,
+attributes or result semantics change. Keep the split settings fixed for
+incremental writes. Use a fresh snapshot and destination when changing
+the split policy or moving from whole-pair output to fragment output.
+Changing only the spatial partitioner preserves the keys.
+
+Parquet is the default sink. Each row contains the identifiers above,
+`operation`, JSON strings `left_attrs` and `right_attrs`,
+integer `srid`, boolean `is_empty` and binary 2D `wkb`. Existing output
+directories are protected against overwrite. To write only previously unseen
+IDs, reuse the parameters above and supply a previous Parquet dataset.
+
+```powershell
+.\scripts\run_full_pipeline.ps1 @overlay `
+    -ExistingResults 'D:\results\batch01' -OutputPath 'D:\results\batch02'
+```
+
+Spark reads the prior `result_id` column and performs a distributed left
+anti join. A full replay produces an empty delta. For subsequent runs, include
+all prior batches in the reference dataset. Serialize writers for the same
+snapshot because concurrent file jobs can read the same set of existing IDs.
+
+For **PostGIS**, prepare a table in a database with the extension enabled.
+
+```sql
+CREATE TABLE public.overlay (
+    result_id text PRIMARY KEY,
+    operation text NOT NULL,
+    left_id text,
+    right_id text,
+    source_pair_id text,
+    left_fragment_id text,
+    right_fragment_id text,
+    left_attrs jsonb,
+    right_attrs jsonb,
+    geom geometry NOT NULL
+);
+CREATE INDEX ON public.overlay (source_pair_id);
+```
+
+For an existing table, add the three nullable text columns before writing.
+Older rows will retain nulls in these columns.
+
+```sql
+ALTER TABLE public.overlay
+    ADD COLUMN IF NOT EXISTS source_pair_id text,
+    ADD COLUMN IF NOT EXISTS left_fragment_id text,
+    ADD COLUMN IF NOT EXISTS right_fragment_id text;
+```
+
+Set `LMSJ_PG_URL` (e.g. `jdbc:postgresql://db:5432/gis`), `LMSJ_PG_USER`
+and `LMSJ_PG_PASSWORD` in the executor environment, or in the launching
+shell for local mode. Use a lowercase `schema.table` and provide the PostgreSQL
+JDBC driver if it is absent from the executor classpath.
+
+```powershell
+.\scripts\run_full_pipeline.ps1 @overlay -OutputFormat PostGIS `
+    -OutputPath public.overlay -JdbcJar 'D:\drivers\postgresql.jar'
+```
+
+Each nonempty partition uses a JDBC connection. Batches of up to 500 rows
+commit independently using `ST_GeomFromWKB` and `ON CONFLICT (result_id) DO
+NOTHING`. Retry with the same keys after a partial failure. The reported row
+count includes rows skipped by PostgreSQL.
+
+To add GeoJSON, Shapefile or another database, implement
+`cn.edu.whu.spatialJoin.io.OverlaySink` with `format` and
+`write(data: DataFrame, destination: String)`. Register the implementation
+in `META-INF/services/cn.edu.whu.spatialJoin.io.OverlaySink`, put the provider
+on the Spark classpath and select its name with `-OutputFormat`.
+
 ## Stable execution profile
 
 Both example methods apply the same reproducible profile before user overrides:
@@ -250,5 +463,5 @@ same preparation dataflow and to support the optional `sizefunction` and
 
 After a successful run, the example prints the selected algorithm and predicate,
 left/right feature counts, effective partition count, planned job count, and the
-final matched-pair count. Spark logs and the Spark Web UI provide task-level and
+matched-pair count or geometry output row count. Spark logs and the Spark Web UI provide task-level and
 executor-level details during execution.

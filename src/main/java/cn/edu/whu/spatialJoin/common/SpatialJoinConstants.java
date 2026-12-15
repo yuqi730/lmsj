@@ -148,7 +148,7 @@ public final class SpatialJoinConstants {
      * separated into two non-empty children.
      */
     public static final String MAX_REFINEMENT_DEPTH = "kdtree.refine.maxDepth";
-    public static final String DEFAULT_REFINE_STRATEGY = REFINE_STRATEGY_FIXED_COUNT;
+    public static final String DEFAULT_REFINE_STRATEGY = REFINE_STRATEGY_ADAPTIVE_LOAD;
     public static final int DEFAULT_MAX_REFINEMENT_DEPTH = -1;
 
     private KDTree() {
@@ -176,7 +176,7 @@ public final class SpatialJoinConstants {
     public static final String MAX_REFINEMENT_DEPTH = "str.refine.maxDepth";
     /** Maximum number of direct children one adaptive STR node may produce in one grouping step. */
     public static final String MAX_CHILDREN = "str.refine.maxChildren";
-    public static final String DEFAULT_REFINE_STRATEGY = REFINE_STRATEGY_FIXED_COUNT;
+    public static final String DEFAULT_REFINE_STRATEGY = REFINE_STRATEGY_ADAPTIVE_LOAD;
     public static final int DEFAULT_MAX_REFINEMENT_DEPTH = -1;
     public static final int DEFAULT_MAX_CHILDREN = 16;
 

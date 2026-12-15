@@ -2574,6 +2574,8 @@ public final class SpatialJoinOperator implements Serializable {
    * @return partition-aware execution summary
    */
   public SpatialJoinResult executePartitionAware(JavaSparkContext sparkContext) {
+    if (options.contains("operation") || options.contains("partition-strategy"))
+      return OverlayExecution$.MODULE$.run(this, sparkContext);
     ensureSupportedJoinConfiguration();
     if (SpatialJoinConstants.Execution.WORKING_SET_MODE_DISK_HYBRID.equalsIgnoreCase(getWorkingSetMode())) {
       return executePartitionAwareDiskHybrid(sparkContext);
@@ -4187,6 +4189,8 @@ public final class SpatialJoinOperator implements Serializable {
   }
 
   public SpatialJoinResult execute(JavaSparkContext sparkContext) {
+    if (options.contains("operation") || options.contains("partition-strategy"))
+      return executePartitionAware(sparkContext);
     long leftCount = countLeft(sparkContext);
     long rightCount = countRight(sparkContext);
     long matchCount = executeLocal(new Configuration()).getMatchCount();
@@ -4365,6 +4369,15 @@ public final class SpatialJoinOperator implements Serializable {
   private SpatialPartitioner.EffectivePlan derivePartitionIntensity(
       SpatialPartitioner.EffectivePlan effectivePlan,
       List<PartProfile> profiles) {
+    return new SpatialPartitioner.EffectivePlan(
+        effectivePlan.getPartitioner(),
+        scorePartitionProfiles(profiles),
+        effectivePlan.getLeftAssignments(),
+        effectivePlan.getRightAssignments());
+  }
+
+  /** Shared normalization for the engineering and legacy planners. */
+  List<PartProfile> scorePartitionProfiles(List<PartProfile> profiles) {
     List<PartProfile> updatedProfiles = new ArrayList<>(profiles.size());
     if (usesCiHybridPartitionIntensity()) {
       long globalMinVertexCount = Long.MAX_VALUE;
@@ -4428,11 +4441,7 @@ public final class SpatialJoinOperator implements Serializable {
             candidateAverageComplexityIntensity(profile)));
       }
     }
-    return new SpatialPartitioner.EffectivePlan(
-        effectivePlan.getPartitioner(),
-        updatedProfiles,
-        effectivePlan.getLeftAssignments(),
-        effectivePlan.getRightAssignments());
+    return updatedProfiles;
   }
 
   private static double candidateAverageComplexityIntensity(PartProfile profile) {

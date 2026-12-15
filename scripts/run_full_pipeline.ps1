@@ -25,6 +25,29 @@ param(
 
     [Alias('PartitionSize')]
     [string]$PartitionThreshold = '128m',
+    [ValidateSet('Intersects', 'Intersection', 'Difference', 'Symmetric-Difference')]
+    [string]$Operation = 'Intersects',
+    [ValidateSet('Quadtree', 'KDTree', 'RTree', 'LAHilbert')]
+    [string]$PartitionStrategy = 'Quadtree',
+    [ValidateSet(2, 4)]
+    [int]$InitialOrderBase = 2,
+    [string]$InitialOrder = 'auto',
+    [int]$MaxInitialOrder = 8,
+    [int]$MaxInitialCells = 65536,
+    [ValidateSet('before', 'during', 'both', 'off')]
+    [string]$SplitMode = 'before',
+    [int]$ComputeSplitThreshold,
+    [string]$OutputPath,
+    [string]$OutputFormat = 'Parquet',
+    [string]$LeftId,
+    [string]$RightId,
+    [string]$ResultNamespace,
+    [string]$ExistingResults,
+    [int]$Srid,
+    [ValidateRange(-1, 2)]
+    [int]$OutputDimension = -1,
+    [switch]$KeepEmptyGeometry,
+    [string]$JdbcJar,
     [double]$PartitionSafetyFraction = 0.8,
     [ValidateSet('exact-binary', 'balanced', 'fast')]
     [string]$ComplexityMode = 'exact-binary',
@@ -65,6 +88,19 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$engineeringKeys = @('Operation','PartitionStrategy','InitialOrderBase','InitialOrder','MaxInitialOrder',
+    'MaxInitialCells','SplitMode','ComputeSplitThreshold','OutputPath','OutputFormat','LeftId','RightId',
+    'ResultNamespace','ExistingResults','Srid','OutputDimension','KeepEmptyGeometry','JdbcJar')
+$engineering = $false
+foreach ($key in $engineeringKeys) {
+    if ($PSBoundParameters.ContainsKey($key)) { $engineering = $true }
+}
+if ($engineering) {
+    if (!$PSBoundParameters.ContainsKey('SplitThreshold')) { $SplitThreshold = 1024 }
+    if (!$PSBoundParameters.ContainsKey('SplitMode') -and !$PrePartitionSplitEnabled) { $SplitMode = 'off' }
+    if ($Operation -ne 'Intersects' -and !$OutputPath) { throw 'Overlay requires -OutputPath' }
+    if ($Operation -eq 'Intersects' -and $OutputPath) { throw 'Intersects is count-only. Use -Operation Intersection for geometry.' }
+}
 $projectRoot = Split-Path -Parent $PSScriptRoot
 $jarPath = Join-Path $projectRoot 'target\LMSJ-1.0-SNAPSHOT.jar'
 
@@ -131,6 +167,9 @@ $submitArgs = @(
     '--conf', "spark.locality.wait=$LocalityWait"
 )
 
+if ($JdbcJar) {
+    $submitArgs += @('--jars', $JdbcJar)
+}
 if ($SchedulerMode -eq 'FAIR') {
     $fairSchedulerFile = Join-Path $projectRoot 'src\main\resources\fairscheduler.xml'
     $submitArgs += @('--conf', "spark.scheduler.allocation.file=$fairSchedulerFile")
@@ -195,6 +234,24 @@ $appArgs = @(
     "--log-level=$LogLevel"
 )
 
+if ($engineering) {
+    $appArgs += @(
+        "--operation=$Operation", "--partition-strategy=$PartitionStrategy",
+        "--initial-order-base=$InitialOrderBase", "--initial-order=$InitialOrder",
+        "--max-initial-order=$MaxInitialOrder", "--max-initial-cells=$MaxInitialCells",
+        "--split-mode=$SplitMode", "--output-format=$OutputFormat", "--output-dimension=$OutputDimension",
+        "--keep-empty-geometry=$($KeepEmptyGeometry.IsPresent.ToString().ToLowerInvariant())"
+    )
+    if ($OutputPath) { $appArgs += "--output-path=$OutputPath" }
+    if ($LeftId) { $appArgs += "--left-id=$LeftId" }
+    if ($RightId) { $appArgs += "--right-id=$RightId" }
+    if ($ResultNamespace) { $appArgs += "--result-namespace=$ResultNamespace" }
+    if ($ExistingResults) { $appArgs += "--existing-results=$ExistingResults" }
+    if ($PSBoundParameters.ContainsKey('Srid')) { $appArgs += "--srid=$Srid" }
+    if ($PSBoundParameters.ContainsKey('ComputeSplitThreshold')) {
+        $appArgs += "--compute-split-threshold=$ComputeSplitThreshold"
+    }
+}
 if ($Separator) {
     $appArgs += "--separator=$Separator"
 }

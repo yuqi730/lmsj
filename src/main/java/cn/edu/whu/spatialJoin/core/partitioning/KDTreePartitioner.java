@@ -18,7 +18,6 @@ import cn.edu.whu.spatialJoin.common.SpatialJoinConstants;
 import cn.edu.whu.spatialJoin.common.SpatialJoinOptions;
 import cn.edu.whu.spatialJoin.common.Summary;
 import cn.edu.whu.spatialJoin.core.partitioning.helper.AbstractFeature;
-import cn.edu.whu.spatialJoin.enums.GeometryType;
 import cn.edu.whu.spatialJoin.geom.EnvelopeNDLite;
 import cn.edu.whu.spatialJoin.geom.util.GeometryHelper;
 import cn.edu.whu.spatialJoin.synopses.AbstractHistogram;
@@ -44,7 +43,7 @@ import java.util.Queue;
  *   <li>{@code adaptive-count}: keep splitting while one node's estimated feature/member count exceeds a derived threshold</li>
  * </ul>
  *
- * <p>To preserve backwards compatibility, the default remains {@code fixed-count}.
+ * <p>The default is {@code adaptive-load}. Count-based strategies require explicit selection.
  */
 @SpatialPartitioner.Metadata(
     disjointSupported = true,
@@ -126,7 +125,7 @@ public class KDTreePartitioner extends SpatialPartitioner {
       adaptiveLeafEnvelopes = new EnvelopeNDLite[0];
       return;
     }
-    construct(summary, toSyntheticFeatures(sample), histogram, numPartitions);
+    construct(summary, weightedPointSample(summary, sample), histogram, numPartitions);
   }
 
   @Override
@@ -575,9 +574,9 @@ public class KDTreePartitioner extends SpatialPartitioner {
   private String normalizeRefinementStrategy(String configuredStrategy) {
     if (SpatialJoinConstants.KDTree.REFINE_STRATEGY_ADAPTIVE_COUNT.equals(configuredStrategy))
       return SpatialJoinConstants.KDTree.REFINE_STRATEGY_ADAPTIVE_COUNT;
-    if (SpatialJoinConstants.KDTree.REFINE_STRATEGY_ADAPTIVE_LOAD.equals(configuredStrategy))
-      return SpatialJoinConstants.KDTree.REFINE_STRATEGY_ADAPTIVE_LOAD;
-    return SpatialJoinConstants.KDTree.REFINE_STRATEGY_FIXED_COUNT;
+    if (SpatialJoinConstants.KDTree.REFINE_STRATEGY_FIXED_COUNT.equals(configuredStrategy))
+      return SpatialJoinConstants.KDTree.REFINE_STRATEGY_FIXED_COUNT;
+    return SpatialJoinConstants.KDTree.DEFAULT_REFINE_STRATEGY;
   }
 
   private long resolveTargetPartitionBytes(SpatialJoinOptions conf) {
@@ -587,6 +586,8 @@ public class KDTreePartitioner extends SpatialPartitioner {
       return conf.getSizeAsBytes(
           SpatialJoinConstants.KDTree.PARTITION_BYTES,
           SpatialJoinConstants.LAHilbert.DEFAULT_PARTITION_BYTES);
+    if (conf.contains("partition-size"))
+      return conf.getSizeAsBytes("partition-size", SpatialJoinConstants.LAHilbert.DEFAULT_PARTITION_BYTES);
     if (conf.contains(SpatialJoinConstants.LAHilbert.PARTITION_BYTES))
       return conf.getSizeAsBytes(
           SpatialJoinConstants.LAHilbert.PARTITION_BYTES,
@@ -661,34 +662,6 @@ public class KDTreePartitioner extends SpatialPartitioner {
     return 0;
   }
 
-  private AbstractFeature[] toSyntheticFeatures(double[][] points) {
-    if (points == null || points.length == 0 || points[0].length == 0)
-      return new AbstractFeature[0];
-    int dims = points.length;
-    int count = points[0].length;
-    AbstractFeature[] features = new AbstractFeature[count];
-    for (int i = 0; i < count; i++) {
-      EnvelopeNDLite pointEnvelope = new EnvelopeNDLite(dims);
-      for (int d = 0; d < dims; d++) {
-        pointEnvelope.setMinCoord(d, points[d][i]);
-        pointEnvelope.setMaxCoord(d, points[d][i]);
-      }
-      features[i] = new AbstractFeature(
-          pointEnvelope,
-          i,
-          1,
-          1L,
-          1L,
-          0.0d,
-          0.0d,
-          1L,
-          0,
-          GeometryType.POINT,
-          null);
-    }
-    return features;
-  }
-
   private int chooseAdaptiveSplitAxis(AbstractFeature[] features, int[] indexes, int preferredAxis) {
     if (numDimensions <= 0)
       return -1;
@@ -734,7 +707,7 @@ public class KDTreePartitioner extends SpatialPartitioner {
       return total;
     for (int index : indexes) {
       if (index >= 0 && index < features.length && features[index] != null)
-        total += Math.max(0L, features[index].getLoadWeight());
+        total = Math.addExact(total, Math.max(0L, features[index].getLoadWeight()));
     }
     return total;
   }

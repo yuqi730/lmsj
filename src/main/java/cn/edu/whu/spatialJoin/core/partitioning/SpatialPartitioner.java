@@ -16,6 +16,7 @@
 package cn.edu.whu.spatialJoin.core.partitioning;
 
 import cn.edu.whu.spatialJoin.common.Summary;
+import cn.edu.whu.spatialJoin.enums.GeometryType;
 import cn.edu.whu.spatialJoin.geom.EnvelopeND;
 import cn.edu.whu.spatialJoin.geom.EnvelopeNDLite;
 import cn.edu.whu.spatialJoin.geom.IFeature;
@@ -182,6 +183,32 @@ public abstract class SpatialPartitioner extends Partitioner implements External
                                           int numPartitions) {
     construct(summary, concatFeatures(leftFeatures, rightFeatures), histogram, numPartitions);
     return buildEffectivePlan(leftFeatures, rightFeatures);
+  }
+
+  /**
+   * Coordinate samples lack per-feature estimates. Distribute the dataset size exactly
+   * across representatives, falling back to coordinate bytes if the size is unknown.
+   */
+  protected static AbstractFeature[] weightedPointSample(Summary summary, double[][] points) {
+    if (points == null || points.length == 0 || points[0].length == 0)
+      return new AbstractFeature[0];
+    int count = points[0].length;
+    long totalBytes = summary.size();
+    if (totalBytes <= 0L)
+      totalBytes = Math.multiplyExact(Math.max(summary.numFeatures(), count), (long) points.length * Double.BYTES);
+    long perPoint = totalBytes / count;
+    long remainder = totalBytes % count;
+    AbstractFeature[] features = new AbstractFeature[count];
+    for (int i = 0; i < count; i++) {
+      EnvelopeNDLite point = new EnvelopeNDLite(points.length);
+      for (int d = 0; d < points.length; d++) {
+        point.setMinCoord(d, points[d][i]);
+        point.setMaxCoord(d, points[d][i]);
+      }
+      long bytes = perPoint + (i < remainder ? 1L : 0L);
+      features[i] = new AbstractFeature(point, i, 1, bytes, bytes, 0.0d, 0.0d, GeometryType.POINT);
+    }
+    return features;
   }
 
   /**
@@ -1731,7 +1758,7 @@ public abstract class SpatialPartitioner extends Partitioner implements External
     return candidatePairCounts;
   }
 
-  private static long estimateCibCandidatePairCount(CibHistogramStats leftStats,
+  public static long estimateCibCandidatePairCount(CibHistogramStats leftStats,
                                                     CibHistogramStats rightStats,
                                                     long leftCount,
                                                     long rightCount,
