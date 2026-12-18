@@ -104,11 +104,10 @@ object OverlayExecution {
     (plan, jobs, hits)
   }
 
-  // Collapse spatial replicas only. Different fragment pairs may have the
-  // same parent IDs or even the same boundary geometry.
+  // Routing and the plane sweep assign one owner per fragment pair.
+  // Distinct pairs may share both parent IDs and even the same geometry.
   private def attachOrigins(hits: RDD[Hit], left: Layer, right: Layer): RDD[Output] =
-    hits.map(h => ((h.left, h.right), h.geometry)).reduceByKey((a, _) => a)
-      .map { case ((i, j), g) => (i.oid, (j.oid, i.label, j.label, g)) }
+    hits.map { case Hit(i, j, g) => (i.oid, (j.oid, i.label, j.label, g)) }
       .join(left.mapValues(_.origin))
       .map { case (_, ((j, l, r, g), a)) => (j, (a, l, r, g)) }
       .join(right.mapValues(_.origin))

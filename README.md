@@ -258,8 +258,8 @@ and use paths accessible to all workers for both inputs and outputs.
 | `Symmetric-Difference` | Symmetric difference of each intersecting fragment pair. |
 
 Each scheduled job runs the plane sweep and applies the selected JTS
-operation to the two pieces. The output stage deduplicates spatial copies
-and attaches both original feature IDs and attributes. Use `-SplitMode off`
+operation to the two pieces. Each output row carries the original feature
+IDs and attributes from both layers. Use `-SplitMode off`
 to compute on intact geometry pairs. Clipping can introduce small coordinate
 changes and alter the dimension of a contact.
 
@@ -295,7 +295,7 @@ operations can be registered in `OverlayConfig.pairOperations`.
 | --- | --- |
 | `-PartitionThreshold` | Defaults to `128m`. Accepts positive sizes such as `256m`. Job and dispatch budgets cap the effective limit shown at startup. |
 | `-InitialOrderBase` | Defaults to `2` for a finer grid. Select `4` to start with fewer cells. |
-| `-InitialOrder` | `auto` uses the ceiling of the base-2 or base-4 logarithm of the estimated number of partitions. Order n gives a 2ⁿ by 2ⁿ grid. Set `0` to start with one cell. |
+| `-InitialOrder` | `auto` uses the ceiling of the base-2 or base-4 logarithm of the estimated number of partitions. Order n requests a 2ⁿ by 2ⁿ grid. If floating-point rounding makes adjacent boundaries coincide, LMSJ halves the cell count on that axis until the boundaries are distinct or only one cell remains. Set `0` to start with one cell. |
 | `-MaxInitialOrder`, `-MaxInitialCells` | Default initial caps of `8` and `65536`. Refinement continues for overloaded cells. |
 | `-PartitionStrategy` | `Quadtree` divides cells equally. `KDTree` estimates a load median on the longer axis. `RTree` indexes left groups by their actual extents in a packed STR tree. Engineering `LAHilbert` uses axis refinement and orders accepted cells by Hilbert position within each level. |
 | `-SplitMode` | `before` (default) splits before partitioning. `during` splits inside the assigned task before scanning. `both` runs both stages. `off` disables geometry splitting. |
@@ -323,7 +323,7 @@ The engineering pipeline always checks the combined load after routing.
 If a spatial split stops reducing load or reaches `-SharedMaxRefinementDepth`,
 LMSJ subdivides by object or fragment ID. A single oversized pair requires
 pre-splitting or a larger budget. Allow extra executor memory for local splits,
-JTS operations and output aggregation. The threshold bounds estimated input load.
+JTS operations and attribute joins. The threshold bounds estimated input load.
 
 The engineering pipeline uses the same `ci-hybrid` score, default alpha of
 `0.6`, capacity-first dynamic programming and resource-aware dispatch as the
@@ -331,11 +331,23 @@ stable profile. It uses observed vertex counts and CIB candidate estimates
 without fitting coefficients. The driver plans from cell summaries while
 executors retain geometry data.
 
-### Deduplicate files and database rows
+### Fragment ownership and repeatable writes
 
-LMSJ deduplicates spatial copies of each fragment pair across jobs. The
-namespace defaults to the two input paths. Parquet and PostGIS use the
-same identifiers.
+Quadtree, KDTree and LAHilbert use the lower-left corner of the overlap
+of the two fragment bounding boxes as a reference point. The plane sweep
+passes the pair to JTS only in the cell that owns this point. Cells include
+their lower edges and exclude their upper edges, except at the outer
+maximum of the common extent. RTree stores each left fragment in one
+anchor group and routes right fragments to matching groups. When a cell
+splits into ID batches, each pair belongs to one batch.
+
+Each hit goes directly to the attribute joins without a global shuffle
+to deduplicate fragment pairs. Distinct fragment pairs keep separate rows
+even when their source IDs or result geometries coincide. The count-only
+`Intersects` operation still counts distinct source pairs.
+
+Parquet and PostGIS use the same identifiers. The namespace defaults to
+the two input paths.
 
 | Column | Meaning |
 | --- | --- |

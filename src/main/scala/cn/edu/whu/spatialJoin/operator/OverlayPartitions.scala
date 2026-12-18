@@ -167,30 +167,45 @@ private[operator] object OverlayPartitions {
   private def quadrants(b: Envelope): Array[Envelope] =
     cut(b, true, 0.5).flatMap(c => cut(c, false, 0.5))
 
+  private case class GridAxis(lo: Double, hi: Double, side: Int) {
+    private val length = hi - lo
+    private def edge(i: Int, n: Int): Double =
+      if (i == n) hi else lo + length * (i.toDouble / n)
+
+    // Rounded edges can coincide on narrow axes. A zero-width cell at the
+    // global maximum would own the same reference point as its neighbor.
+    val size: Int = {
+      var n = side
+      while (n > 1 && (1 to n).exists(i => edge(i - 1, n) >= edge(i, n))) n /= 2
+      n
+    }
+
+    def apply(i: Int): Double = edge(i, size)
+    def locate(v: Double): Int =
+      if (size == 1) 0 else math.max(0, math.min(size - 1, ((v - lo) / length * size).toInt))
+
+    // Include adjacent cells for closed-edge routing and rounding at a cut.
+    def candidates(min: Double, max: Double): Iterator[Int] =
+      math.max(0, locate(min) - 1).to(math.min(size - 1, locate(max) + 1)).iterator
+  }
+
   private case class Grid(domain: Envelope, side: Int) {
-    private def locate(v: Double, lo: Double, length: Double): Int =
-      if (length == 0) 0 else math.max(0, math.min(side - 1, ((v - lo) / length * side).toInt))
-    private def x(i: Int): Double = if (i == side) domain.getMaxX else domain.getMinX + domain.getWidth * i / side
-    private def y(i: Int): Double = if (i == side) domain.getMaxY else domain.getMinY + domain.getHeight * i / side
+    private val x = GridAxis(domain.getMinX, domain.getMaxX, side)
+    private val y = GridAxis(domain.getMinY, domain.getMaxY, side)
+
     def centerId(b: Envelope): Int = {
       val c = b.centre()
-      locate(c.x, domain.getMinX, domain.getWidth) * side + locate(c.y, domain.getMinY, domain.getHeight)
+      x.locate(c.x) * y.size + y.locate(c.y)
     }
     def route(p: Piece): Iterator[(Cell, Piece)] = {
       val b = p.bounds
       if (!domain.intersects(b)) return Iterator.empty
-      val x0 = locate(b.getMinX, domain.getMinX, domain.getWidth)
-      val x1 = locate(b.getMaxX, domain.getMinX, domain.getWidth)
-      val y0 = locate(b.getMinY, domain.getMinY, domain.getHeight)
-      val y1 = locate(b.getMaxY, domain.getMinY, domain.getHeight)
-      // Closed grid edges, including the upper global boundary.
       for {
-        i <- math.max(0, x0 - 1).to(math.min(side - 1, x1 + 1)).iterator
-        j <- math.max(0, y0 - 1).to(math.min(side - 1, y1 + 1)).iterator
-        if (domain.getWidth > 0 || i == 0) && (domain.getHeight > 0 || j == 0)
+        i <- x.candidates(b.getMinX, b.getMaxX)
+        j <- y.candidates(b.getMinY, b.getMaxY)
         box = new Envelope(x(i), x(i + 1), y(j), y(j + 1))
         if box.intersects(b)
-      } yield (Cell(i * side + j, box), p)
+      } yield (Cell(i * y.size + j, box), p)
     }
   }
 
