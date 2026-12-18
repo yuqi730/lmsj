@@ -48,6 +48,9 @@ param(
     [ValidateSet('auto', 'memory', 'disk-hybrid')]
     [string]$WorkingSetMode = 'auto',
 
+    [ValidateSet('none', 'global')]
+    [string]$ObjectPairDedupMode = 'none',
+
     [ValidateSet('concurrent', 'sequential')]
     [string]$ExecutionMode = 'concurrent',
 
@@ -181,7 +184,7 @@ $appArgs = @(
     "--sj.execution.job.memoryBudgetRatio=$JobMemoryBudgetRatio",
     '--sj.execution.partitionRefinementLoadEstimateMode=materialized-geometry',
     '--sj.execution.partitionLoadEstimateMode=conservative-heap',
-    '--sj.execution.objectPairDedup.mode=none',
+    "--sj.execution.objectPairDedup.mode=$ObjectPairDedupMode",
     '--sj.execution.objectPairDedup.countInComputeTime=false',
     "--sj.execution.disk.basePath=$DiskMaterializationBasePath",
     "--spark.driver.memory=$DriverMemory",

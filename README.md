@@ -174,6 +174,7 @@ remote workers.
 | `-RefinementEffectivePruningEnabled` | `true` | Remove ineffective leaves before constructing the final plan. |
 | `-PartitionRoutingMode` | `grid-directory` | Route objects through the LAHilbert grid directory. |
 | `-SharedMaxRefinementDepth` | `-1` | Unlimited shared LAHilbert/KD/STR refinement depth. |
+| `-ObjectPairDedupMode` | `none` | Use `global` to count distinct original record pairs across fragments and jobs. |
 | `-WorkingSetMode` | `auto` | Select `memory` or `disk-hybrid` with the stable file-size/budget rule. |
 | `-ExecutionMode` | `concurrent` | Execute planned jobs concurrently or sequentially. |
 | `-ThreadPoolSize` | `6` | Driver-side job-dispatch thread count. |
@@ -228,13 +229,35 @@ Both example methods apply the same reproducible profile before user overrides:
    partitions and uses at most `0.8` of the global execution-memory budget.
 5. `JobDispatcher` uses resource-aware concurrent execution with a six-thread
    pool and at most six active jobs.
-6. Partition-local execution uses the binary MBR filter, automatic plane-sweep
-   axis selection, exact geometry refinement, and deterministic duplicate
-   avoidance.
+6. The partition-local plane sweep checks the lower-left corner of each MBR
+   overlap before exact refinement. Only the owning partition evaluates the
+   predicate. Internal upper edges are open and global maxima are included.
 
 Local and standalone modes therefore share the same read, split, partition,
 profile, planning, dispatch, and local-join chain. Their only intended
 difference is the Spark master and resource placement.
+
+### Reference points and original record pairs
+
+Reference points eliminate replicated candidates across partitions. Pieces
+created inside a local join inherit the input pair's reference point. Once
+one piece pair intersects, the local join skips the remaining candidates for
+that input pair. Pieces produced before partitioning are separate inputs and
+can produce multiple matches for the same original pair.
+
+Use `-ObjectPairDedupMode global` (or `--sj.execution.objectPairDedup.mode=global`)
+to count each pair of original input records once. Spark assigns a numeric
+ID per input record before replication or splitting. The IDs identify records
+within this run. They are independent of source attribute names. The global
+count uses temporary pair files and removes them after aggregation. The
+default `none` keeps the historical count of matching partition inputs.
+
+For per-partition diagnostics, pass
+`-ExtraOption @('--sj.execution.debug.auditPartitionJoin=true')`.
+`rawCandidateCount` counts MBR candidates reaching the ownership check,
+including false positives. `rejectedByReferencePoint` counts non-owners.
+`exactTestCount` counts candidates sent for refinement. `keptCount` counts
+matches at the partition level, before any global aggregation.
 
 ### CI metric and complexity coefficients
 

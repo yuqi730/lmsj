@@ -34,6 +34,7 @@ import java.util.Deque;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.function.Predicate;
 import org.apache.spark.util.LongAccumulator;
 
 /**
@@ -702,21 +703,21 @@ public class SpatialJoinAlgorithms {
     List<Geometry> filteredS = retainUsable2DGeometries(s);
     if (filteredR.isEmpty() || filteredS.isEmpty())
       return 0;
-    double[][] coordsR = getMBRs(filteredR);
-    double[][] coordsS = getMBRs(filteredS);
+    return sweepGeometryMBRs(filteredR, filteredS, (i, j, refPoint) -> {
+      if (intersectsSafely(filteredR.get(i), filteredS.get(j)) && results != null)
+        results.accept(i, j, refPoint);
+    }, mbrTests, axisMode, implementation, observer);
+  }
+
+  private static int sweepGeometryMBRs(List<Geometry> left, List<Geometry> right, SJResult candidate,
+                                       LongAccumulator mbrTests, String axisMode, String implementation,
+                                       PlaneSweepObserver observer) {
+    double[][] a = getMBRs(left);
+    double[][] b = getMBRs(right);
     return planeSweepRectangles(
-        new double[][]{coordsR[0], coordsR[1]},
-        new double[][]{coordsR[2], coordsR[3]},
-        new double[][]{coordsS[0], coordsS[1]},
-        new double[][]{coordsS[2], coordsS[3]},
-        (i, j, refPoint) -> {
-          if (intersectsSafely(filteredR.get(i), filteredS.get(j)) && results != null)
-            results.accept(i, j, refPoint);
-        },
-        mbrTests,
-        axisMode,
-        implementation,
-        observer);
+        new double[][]{a[0], a[1]}, new double[][]{a[2], a[3]},
+        new double[][]{b[0], b[1]}, new double[][]{b[2], b[3]},
+        candidate, mbrTests, axisMode, implementation, observer);
   }
 
   /**
@@ -791,6 +792,14 @@ public class SpatialJoinAlgorithms {
                                                             SJResult results, LongAccumulator mbrTests,
                                                             String axisMode, String implementation,
                                                             PlaneSweepObserver observer) {
+    return spatialJoinIntersectsBinaryFilterRefine(r, s, results, mbrTests, axisMode, implementation, observer, null);
+  }
+
+  /** Check ownership using the sweep coordinates before decoding either geometry for refinement. */
+  public static int spatialJoinIntersectsBinaryFilterRefine(List<IFeature> r, List<IFeature> s,
+                                                            SJResult results, LongAccumulator mbrTests,
+                                                            String axisMode, String implementation,
+                                                            PlaneSweepObserver observer, Predicate<double[]> owns) {
     if (r == null || s == null || r.isEmpty() || s.isEmpty())
       return 0;
 
@@ -806,6 +815,8 @@ public class SpatialJoinAlgorithms {
         new double[][]{right.minX, right.minY},
         new double[][]{right.maxX, right.maxY},
         (i, j, refPoint) -> {
+          if (owns != null && !owns.test(refPoint))
+            return;
           int leftIndex = left.originalIndexes[i];
           int rightIndex = right.originalIndexes[j];
           if (intersectsSafely(r.get(leftIndex).getGeometry(), s.get(rightIndex).getGeometry())) {
@@ -923,56 +934,7 @@ public class SpatialJoinAlgorithms {
    */
   public static int spatialJoinIntersectsWithSimplification2(List<IFeature> r, List<IFeature> s, int threshold,
                                                             SJResult results, LongAccumulator mbrTests) {
-    GeometryFactory geometryFactory = r.get(0).getGeometry().getFactory();
-    // A set of reported results to run duplicate elimination
-    Set<Long> reportedPairs = new HashSet<>();
-    // Run quad split for both inputs
-    List<Geometry> simplifiedR = new ArrayList<>();
-    // Map each part to its main
-    IntArray mappingR = new IntArray();
-    for (int iGeom = 0; iGeom < r.size(); iGeom++) {
-      List<Geometry> parts = quadSplitIfUsable(r.get(iGeom).getGeometry(), threshold);
-      simplifiedR.addAll(parts);
-      for (int i = 0; i < parts.size(); i++)
-        mappingR.add(iGeom);
-    }
-    // Simplify the second dataset (s)
-    List<Geometry> simplifiedS = new ArrayList<>();
-    IntArray mappingS = new IntArray();
-    for (int iGeom = 0; iGeom < s.size(); iGeom++) {
-      List<Geometry> parts = quadSplitIfUsable(s.get(iGeom).getGeometry(), threshold);
-      simplifiedS.addAll(parts);
-      for (int i = 0; i < parts.size(); i++)
-        mappingS.add(iGeom);
-    }
-    if (simplifiedR.isEmpty() || simplifiedS.isEmpty()) {
-      return 0;
-    }
-    // Find overlaps between the simplified lists
-    final EnvelopeND mbr1 = new EnvelopeND(geometryFactory, 2);
-    final EnvelopeND mbr2 = new EnvelopeND(geometryFactory, 2);
-    spatialJoinIntersectsPlaneSweep(simplifiedR, simplifiedS, (i, j, refPoint) -> {
-      // Retrieve the indexes of the original geometries
-      i = mappingR.get(i);
-      j = mappingS.get(j);
-      long pair = encodePair(i, j);
-      if (!reportedPairs.contains(pair)) {
-        // First time to find this pair, report it and add it to the list of reported pairs
-        reportedPairs.add(pair);
-        if (results != null) {
-          // Compute the correct reference point based on the original polygons
-          mbr1.setEmpty();
-          mbr1.merge(r.get(i).getGeometry());
-          mbr2.setEmpty();
-          mbr2.merge(s.get(j).getGeometry());
-          refPoint[0] = Math.max(mbr1.getMinCoord(0), mbr2.getMinCoord(0));
-          refPoint[1] = Math.max(mbr1.getMinCoord(1), mbr2.getMinCoord(1));
-          results.accept(i, j, refPoint);
-        }
-      }
-    }, mbrTests);
-
-    return reportedPairs.size();
+    return spatialJoinIntersectsWithSimplification2(r, s, threshold, results, mbrTests, "x", "classic", null);
   }
 
   /**
@@ -1012,48 +974,65 @@ public class SpatialJoinAlgorithms {
                                                              SJResult results, LongAccumulator mbrTests,
                                                              String axisMode, String implementation,
                                                              PlaneSweepObserver observer) {
-    GeometryFactory geometryFactory = r.get(0).getGeometry().getFactory();
-    Set<Long> reportedPairs = new HashSet<>();
-    List<Geometry> simplifiedR = new ArrayList<>();
-    IntArray mappingR = new IntArray();
-    for (int iGeom = 0; iGeom < r.size(); iGeom++) {
-      List<Geometry> parts = quadSplitIfUsable(r.get(iGeom).getGeometry(), threshold);
-      simplifiedR.addAll(parts);
-      for (int i = 0; i < parts.size(); i++)
-        mappingR.add(iGeom);
-    }
-    List<Geometry> simplifiedS = new ArrayList<>();
-    IntArray mappingS = new IntArray();
-    for (int iGeom = 0; iGeom < s.size(); iGeom++) {
-      List<Geometry> parts = quadSplitIfUsable(s.get(iGeom).getGeometry(), threshold);
-      simplifiedS.addAll(parts);
-      for (int i = 0; i < parts.size(); i++)
-        mappingS.add(iGeom);
-    }
-    if (simplifiedR.isEmpty() || simplifiedS.isEmpty()) {
+    return spatialJoinIntersectsWithSimplification2(
+        r, s, threshold, results, mbrTests, axisMode, implementation, observer, null);
+  }
+
+  /** Local pieces inherit the reference point of the pair that was routed to this partition. */
+  public static int spatialJoinIntersectsWithSimplification2(List<IFeature> r, List<IFeature> s, int threshold,
+                                                             SJResult results, LongAccumulator mbrTests,
+                                                             String axisMode, String implementation,
+                                                             PlaneSweepObserver observer, Predicate<double[]> owns) {
+    if (r.isEmpty() || s.isEmpty())
       return 0;
-    }
-    final EnvelopeND mbr1 = new EnvelopeND(geometryFactory, 2);
-    final EnvelopeND mbr2 = new EnvelopeND(geometryFactory, 2);
-    spatialJoinIntersectsPlaneSweep(simplifiedR, simplifiedS, (i, j, refPoint) -> {
-      i = mappingR.get(i);
-      j = mappingS.get(j);
-      long pair = encodePair(i, j);
-      if (!reportedPairs.contains(pair)) {
+    SplitInput left = new SplitInput(r, threshold);
+    SplitInput right = new SplitInput(s, threshold);
+    if (left.parts.isEmpty() || right.parts.isEmpty())
+      return 0;
+
+    Set<Long> reportedPairs = new HashSet<>();
+    sweepGeometryMBRs(left.parts, right.parts, (i, j, refPoint) -> {
+      int a = left.parents.get(i);
+      int b = right.parents.get(j);
+      long pair = encodePair(a, b);
+      if (reportedPairs.contains(pair))
+        return;
+      refPoint[0] = Math.max(left.minX[a], right.minX[b]);
+      refPoint[1] = Math.max(left.minY[a], right.minY[b]);
+      if (owns != null && !owns.test(refPoint))
+        return;
+      // A missed piece does not rule out a later hit for the same input pair.
+      if (intersectsSafely(left.parts.get(i), right.parts.get(j))) {
         reportedPairs.add(pair);
-        if (results != null) {
-          mbr1.setEmpty();
-          mbr1.merge(r.get(i).getGeometry());
-          mbr2.setEmpty();
-          mbr2.merge(s.get(j).getGeometry());
-          refPoint[0] = Math.max(mbr1.getMinCoord(0), mbr2.getMinCoord(0));
-          refPoint[1] = Math.max(mbr1.getMinCoord(1), mbr2.getMinCoord(1));
-          results.accept(i, j, refPoint);
-        }
+        if (results != null)
+          results.accept(a, b, refPoint);
       }
     }, mbrTests, axisMode, implementation, observer);
-
     return reportedPairs.size();
+  }
+
+  /** Keep the input minima separate from the piece coordinates sorted by the sweep. */
+  private static final class SplitInput {
+    final List<Geometry> parts = new ArrayList<>();
+    final IntArray parents = new IntArray();
+    final double[] minX, minY;
+
+    SplitInput(List<IFeature> features, int threshold) {
+      minX = new double[features.size()];
+      minY = new double[features.size()];
+      for (int i = 0; i < features.size(); i++) {
+        Geometry geometry = features.get(i).getGeometry();
+        List<Geometry> pieces = quadSplitIfUsable(geometry, threshold);
+        if (pieces.isEmpty())
+          continue;
+        Envelope bounds = geometry.getEnvelopeInternal();
+        minX[i] = bounds.getMinX();
+        minY[i] = bounds.getMinY();
+        parts.addAll(pieces);
+        for (int j = 0; j < pieces.size(); j++)
+          parents.add(i);
+      }
+    }
   }
 
   private static Polygon createRectangle(double minx, double miny, double maxx, double maxy, GeometryFactory f) {

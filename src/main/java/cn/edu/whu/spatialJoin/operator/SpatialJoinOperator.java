@@ -73,6 +73,7 @@ import java.util.Set;
 import java.util.TreeSet;
 import java.util.UUID;
 import java.util.concurrent.Future;
+import java.util.function.Predicate;
 
 /**
  * Spatial join entry for the unified operator layer.
@@ -973,6 +974,8 @@ public final class SpatialJoinOperator implements Serializable {
     private final int jobId;
     private final long expectedLeftCount;
     private final long expectedRightCount;
+    private long rawCandidateCount;
+    private long rejectedByReferencePoint;
 
     private PartitionJoinAuditContext(String executionSource,
                                       int jobId,
@@ -3548,14 +3551,12 @@ public final class SpatialJoinOperator implements Serializable {
                                               int partitionId,
                                               int loadedLeftCount,
                                               int loadedRightCount,
-                                              long rawMatchCount,
-                                              long keptMatchCount,
-                                              long rejectedByReferencePoint) {
+                                              long keptMatchCount) {
     if (auditContext == null)
       return;
     System.out.println(String.format(
         "[Partition audit] source=%s, jobId=%d, partitionId=%d, loadedLeft=%d, loadedRight=%d, " +
-            "profileLeft=%d, profileRight=%d, rawCandidateCount=%d, keptCount=%d, rejectedByReferencePoint=%d",
+            "profileLeft=%d, profileRight=%d, rawCandidateCount=%d, keptCount=%d, rejectedByReferencePoint=%d, exactTestCount=%d",
         auditContext.executionSource,
         auditContext.jobId,
         partitionId,
@@ -3563,9 +3564,10 @@ public final class SpatialJoinOperator implements Serializable {
         loadedRightCount,
         auditContext.expectedLeftCount,
         auditContext.expectedRightCount,
-        rawMatchCount,
+        auditContext.rawCandidateCount,
         keptMatchCount,
-        rejectedByReferencePoint));
+        auditContext.rejectedByReferencePoint,
+        auditContext.rawCandidateCount - auditContext.rejectedByReferencePoint));
   }
 
   /**
@@ -6602,18 +6604,14 @@ public final class SpatialJoinOperator implements Serializable {
     int loadedLeftCount = leftList.size();
     int loadedRightCount = rightList.size();
     if (leftList.isEmpty() || rightList.isEmpty()) {
-      printPartitionJoinAudit(auditContext, partitionId, loadedLeftCount, loadedRightCount, 0L, 0L, 0L);
+      printPartitionJoinAudit(auditContext, partitionId, loadedLeftCount, loadedRightCount, 0L);
       if (partitionJoinCalls != null)
         partitionJoinCalls.add(1L);
       if (localJoinNanos != null)
         localJoinNanos.add(System.nanoTime() - startNanos);
       return 0L;
     }
-    cn.edu.whu.spatialJoin.geom.EnvelopeNDLite partitionEnvelope = partitioner.getPartitionMBR(partitionId);
-    cn.edu.whu.spatialJoin.geom.EnvelopeNDLite partitioningEnvelope = partitioner.getEnvelope();
-    final long[] rawCandidateCount = {0L};
     final long[] matchCount = {0L};
-    final long[] rejectedByReferencePoint = {0L};
     SpatialJoinAlgorithms.PlaneSweepObserver observer = (axis, implementation) -> {
       if (axis == null)
         return;
@@ -6636,13 +6634,9 @@ public final class SpatialJoinOperator implements Serializable {
     runConfiguredPartitionJoin(
         leftList,
         rightList,
+        partitionFilter(partitioner, partitionId, useReferencePointDuplicateAvoidance, auditContext),
         (leftIndex, rightIndex, refPoint) -> {
-          rawCandidateCount[0]++;
-          if (!useReferencePointDuplicateAvoidance ||
-              ownsReferencePoint(partitioningEnvelope, partitionEnvelope, refPoint))
-            matchCount[0]++;
-          else
-            rejectedByReferencePoint[0]++;
+          matchCount[0]++;
         },
         observer);
     printPartitionJoinAudit(
@@ -6650,9 +6644,7 @@ public final class SpatialJoinOperator implements Serializable {
         partitionId,
         loadedLeftCount,
         loadedRightCount,
-        rawCandidateCount[0],
-        matchCount[0],
-        rejectedByReferencePoint[0]);
+        matchCount[0]);
     if (partitionJoinCalls != null)
       partitionJoinCalls.add(1L);
     if (localJoinNanos != null)
@@ -6684,14 +6676,10 @@ public final class SpatialJoinOperator implements Serializable {
     int loadedLeftCount = leftList.size();
     int loadedRightCount = rightList.size();
     if (leftList.isEmpty() || rightList.isEmpty()) {
-      printPartitionJoinAudit(auditContext, partitionId, loadedLeftCount, loadedRightCount, 0L, 0L, 0L);
+      printPartitionJoinAudit(auditContext, partitionId, loadedLeftCount, loadedRightCount, 0L);
       return Collections.emptyIterator();
     }
-    cn.edu.whu.spatialJoin.geom.EnvelopeNDLite partitionEnvelope = partitioner.getPartitionMBR(partitionId);
-    cn.edu.whu.spatialJoin.geom.EnvelopeNDLite partitioningEnvelope = partitioner.getEnvelope();
-    final long[] rawCandidateCount = {0L};
     final long[] emittedCount = {0L};
-    final long[] rejectedByReferencePoint = {0L};
     SpatialJoinAlgorithms.PlaneSweepObserver observer = (axis, implementation) -> {
       if (axis == null)
         return;
@@ -6720,17 +6708,12 @@ public final class SpatialJoinOperator implements Serializable {
       runConfiguredPartitionJoin(
           leftList,
           rightList,
+          partitionFilter(partitioner, partitionId, useReferencePointDuplicateAvoidance, auditContext),
           (leftIndex, rightIndex, refPoint) -> {
-            rawCandidateCount[0]++;
-            if (useReferencePointDuplicateAvoidance &&
-                !ownsReferencePoint(partitioningEnvelope, partitionEnvelope, refPoint)) {
-              rejectedByReferencePoint[0]++;
-              return;
-            }
             Long leftOid = readJoinOid(leftList, leftIndex);
             Long rightOid = readJoinOid(rightList, rightIndex);
             if (leftOid == null || rightOid == null)
-              return;
+              throw new IllegalStateException("Missing source OID during object-pair output");
             try {
               pairWriter.write(Long.toString(leftOid));
               pairWriter.write('\t');
@@ -6751,9 +6734,7 @@ public final class SpatialJoinOperator implements Serializable {
           partitionId,
           loadedLeftCount,
           loadedRightCount,
-          rawCandidateCount[0],
-          emittedCount[0],
-          rejectedByReferencePoint[0]);
+          emittedCount[0]);
       return new DeletingLineIterator(spillFile);
     } catch (IOException e) {
       deleteFileQuietly(spillFile);
@@ -6797,14 +6778,10 @@ public final class SpatialJoinOperator implements Serializable {
     int loadedLeftCount = leftList.size();
     int loadedRightCount = rightList.size();
     if (leftList.isEmpty() || rightList.isEmpty()) {
-      printPartitionJoinAudit(auditContext, partitionId, loadedLeftCount, loadedRightCount, 0L, 0L, 0L);
+      printPartitionJoinAudit(auditContext, partitionId, loadedLeftCount, loadedRightCount, 0L);
       return 0L;
     }
-    cn.edu.whu.spatialJoin.geom.EnvelopeNDLite partitionEnvelope = partitioner.getPartitionMBR(partitionId);
-    cn.edu.whu.spatialJoin.geom.EnvelopeNDLite partitioningEnvelope = partitioner.getEnvelope();
-    final long[] rawCandidateCount = {0L};
     final long[] emittedCount = {0L};
-    final long[] rejectedByReferencePoint = {0L};
     SpatialJoinAlgorithms.PlaneSweepObserver observer = (axis, implementation) -> {
       if (axis == null)
         return;
@@ -6828,17 +6805,12 @@ public final class SpatialJoinOperator implements Serializable {
       runConfiguredPartitionJoin(
           leftList,
           rightList,
+          partitionFilter(partitioner, partitionId, useReferencePointDuplicateAvoidance, auditContext),
           (leftIndex, rightIndex, refPoint) -> {
-            rawCandidateCount[0]++;
-            if (useReferencePointDuplicateAvoidance &&
-                !ownsReferencePoint(partitioningEnvelope, partitionEnvelope, refPoint)) {
-              rejectedByReferencePoint[0]++;
-              return;
-            }
             Long leftOid = readJoinOid(leftList, leftIndex);
             Long rightOid = readJoinOid(rightList, rightIndex);
             if (leftOid == null || rightOid == null)
-              return;
+              throw new IllegalStateException("Missing source OID during object-pair output");
             try {
               writer.write(Long.toString(leftOid));
               writer.write('\t');
@@ -6858,9 +6830,7 @@ public final class SpatialJoinOperator implements Serializable {
         partitionId,
         loadedLeftCount,
         loadedRightCount,
-        rawCandidateCount[0],
-        emittedCount[0],
-        rejectedByReferencePoint[0]);
+        emittedCount[0]);
     return emittedCount[0];
   }
 
@@ -6875,8 +6845,27 @@ public final class SpatialJoinOperator implements Serializable {
     return new BufferedWriter(new OutputStreamWriter(fileSystem.create(outputPath, true), StandardCharsets.UTF_8));
   }
 
+  /** Count candidates at the refine boundary, including MBR false positives. */
+  private static Predicate<double[]> partitionFilter(SpatialPartitioner partitioner, int partitionId,
+                                                      boolean checkOwner, PartitionJoinAuditContext audit) {
+    if (!checkOwner && audit == null)
+      return null;
+    EnvelopeNDLite global = partitioner.getEnvelope();
+    EnvelopeNDLite cell = partitioner.getPartitionMBR(partitionId);
+    return point -> {
+      boolean owned = !checkOwner || ownsReferencePoint(global, cell, point);
+      if (audit != null) {
+        audit.rawCandidateCount++;
+        if (!owned)
+          audit.rejectedByReferencePoint++;
+      }
+      return owned;
+    };
+  }
+
   private void runConfiguredPartitionJoin(List<IFeature> leftList,
                                           List<IFeature> rightList,
+                                          Predicate<double[]> owns,
                                           SpatialJoinAlgorithms.SJResult callback,
                                           SpatialJoinAlgorithms.PlaneSweepObserver observer) {
     if (isJoinSimplificationEnabled()) {
@@ -6888,7 +6877,8 @@ public final class SpatialJoinOperator implements Serializable {
           null,
           getPlaneSweepAxis(),
           getPlaneSweepImplementation(),
-          observer);
+          observer,
+          owns);
     } else {
       SpatialJoinAlgorithms.spatialJoinIntersectsBinaryFilterRefine(
           leftList,
@@ -6897,7 +6887,8 @@ public final class SpatialJoinOperator implements Serializable {
           null,
           getPlaneSweepAxis(),
           getPlaneSweepImplementation(),
-          observer);
+          observer,
+          owns);
     }
   }
 
@@ -7019,9 +7010,12 @@ public final class SpatialJoinOperator implements Serializable {
   private JavaPairRDD<Long, IFeature> prepareFeaturesByOid(JavaRDD<IFeature> features) {
     if (features == null)
       return null;
+    // The assignment join discards the RDD key. Keep it on the feature for source-pair output.
+    final boolean keepOid = isGlobalObjectPairDedupEnabled();
     return features
         .zipWithUniqueId()
-        .mapToPair(tuple -> new Tuple2<>(tuple._2, tuple._1))
+        .mapToPair(tuple -> new Tuple2<Long, IFeature>(tuple._2,
+            keepOid ? Feature.projectToGeometryAndOid(tuple._1, tuple._2) : tuple._1))
         .persist(resolvePreparedFeatureStorageLevel());
   }
 
@@ -7036,6 +7030,9 @@ public final class SpatialJoinOperator implements Serializable {
   private JavaRDD<IFeature> prepareDiskHybridStagingFeatures(JavaRDD<IFeature> features) {
     if (features == null)
       return null;
+    // The pre-split path already attaches the source OID before producing fragments.
+    if (isGlobalObjectPairDedupEnabled())
+      features = features.zipWithUniqueId().map(t -> Feature.projectToGeometryAndOid(t._1, t._2));
     return features.persist(StorageLevel.DISK_ONLY());
   }
 
