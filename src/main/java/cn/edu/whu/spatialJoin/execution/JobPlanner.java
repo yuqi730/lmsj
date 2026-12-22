@@ -311,37 +311,59 @@ public final class JobPlanner implements Serializable {
     return immutableGroups;
   }
 
-  /**
-   * Derives both job-packing and dispatch budgets from Spark executor resources.
-   *
-   * <p>The global dispatch budget is {@code M * (1 - alpha)}, where:
-   * <ul>
-   *   <li>{@code M} is the sum of all executor-memory allocations</li>
-   *   <li>{@code alpha} is {@code spark.memory.storageFraction}</li>
-   * </ul>
-   *
-   * <p>If {@code sj.execution.job.memoryBudgetRatio} is positive, the job-packing budget becomes
-   * {@code globalBudget * ratio}. An explicit {@code sj.execution.job.memoryBudget} keeps the legacy
-   * behavior and uses the same fixed value for both job packing and active dispatch.
-   */
+  /** Engineering budgets use the same safety factor for the full window and each core. */
+  private static long overlayWindowBytes(SpatialJoinOptions options) {
+    double safety = options.getDouble(SpatialJoinConstants.LAHilbert.SAFETY_FRACTION,
+        SpatialJoinConstants.LAHilbert.DEFAULT_SAFETY_FRACTION);
+    double fraction = options.getDouble(SpatialJoinConstants.SparkDefaults.MEMORY_FRACTION_KEY,
+        SpatialJoinConstants.SparkDefaults.MEMORY_FRACTION);
+    if (!(safety > 0 && safety <= 1 && fraction > 0 && fraction <= 1)) {
+      throw new IllegalArgumentException("Partition safety and spark.memory.fraction must both be in (0, 1]");
+    }
+    long totalBytes = Math.multiplyExact(resolveExecutionMemoryBytes(options), resolveExecutorInstances(options));
+    return (long) (totalBytes * safety * fraction);
+  }
+
+  /** Use the actual local parallelism or the configured homogeneous executor layout. */
+  public static long overlayPartitionBudgetBytes(SpatialJoinOptions options) {
+    int cores;
+    if (isLocalMaster(options)) {
+      String master = options.getString("spark.master", "local").trim();
+      // Spark accepts local, local[N], local[*] and local[N,maxFailures].
+      String threads = master.equals("local") ? "1" : master.substring(master.indexOf('[') + 1,
+          master.indexOf(']')).split(",")[0].trim();
+      cores = threads.equals("*") ? Runtime.getRuntime().availableProcessors() : Integer.parseInt(threads);
+    } else {
+      cores = options.getInt(SpatialJoinConstants.SparkDefaults.EXECUTOR_CORES_KEY,
+          SpatialJoinConstants.SparkDefaults.EXECUTOR_CORES);
+    }
+    if (cores <= 0) {
+      throw new IllegalArgumentException("The number of cores per worker must be positive");
+    }
+    return overlayWindowBytes(options) / ((long) cores * resolveExecutorInstances(options));
+  }
+
+  /** An explicit budget overrides job packing and dispatch within the engineering safety limit. */
   private static BudgetDerivation deriveBudgets(SpatialJoinOptions options) {
+    boolean overlay = options != null && (options.contains("operation") || options.contains("partition-strategy"));
+    long window = overlay ? overlayWindowBytes(options) : Long.MAX_VALUE;
     if (options != null && options.contains(SpatialJoinConstants.Execution.JOB_MEMORY_BUDGET)) {
-      long explicitBudget = Math.max(1L, options.getSizeAsBytes(
+      long explicitBudget = Math.min(window, options.getSizeAsBytes(
           SpatialJoinConstants.Execution.JOB_MEMORY_BUDGET,
           SpatialJoinConstants.Execution.DEFAULT_JOB_MEMORY_BUDGET_BYTES));
       return new BudgetDerivation(explicitBudget, explicitBudget);
     }
 
-    long executorMemoryBytes = resolveExecutionMemoryBytes(options);
-    int executorInstances = resolveExecutorInstances(options);
-    double storageFraction = options == null
-        ? SpatialJoinConstants.SparkDefaults.STORAGE_FRACTION
-        : options.getDouble(
-            SpatialJoinConstants.SparkDefaults.STORAGE_FRACTION_KEY,
-            SpatialJoinConstants.SparkDefaults.STORAGE_FRACTION);
-    long totalExecutorMemoryBytes = Math.max(1L, executorMemoryBytes) * Math.max(1, executorInstances);
-    long derivedBudget = (long) (totalExecutorMemoryBytes * Math.max(0.0d, 1.0d - storageFraction));
-    long globalBudget = Math.max(1L, derivedBudget);
+    if (!overlay) {
+      // Preserve the stable profile's storage-based budget.
+      double storageFraction = options == null
+          ? SpatialJoinConstants.SparkDefaults.STORAGE_FRACTION
+          : options.getDouble(SpatialJoinConstants.SparkDefaults.STORAGE_FRACTION_KEY,
+              SpatialJoinConstants.SparkDefaults.STORAGE_FRACTION);
+      long totalBytes = Math.max(1L, resolveExecutionMemoryBytes(options)) * resolveExecutorInstances(options);
+      window = (long) (totalBytes * Math.max(0.0d, 1.0d - storageFraction));
+    }
+    long globalBudget = Math.max(1L, window);
     double ratio = options == null
         ? SpatialJoinConstants.Execution.DEFAULT_JOB_MEMORY_BUDGET_RATIO
         : options.getDouble(

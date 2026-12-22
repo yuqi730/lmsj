@@ -164,8 +164,8 @@ remote workers.
 | `-ShufflePartitions` | `50` | Spark SQL shuffle partition count. |
 | `-SchedulerMode` | `FAIR` | Spark scheduler mode used by concurrent jobs. |
 | `-LocalityWait` | `0s` | Avoid locality-delay bias between concurrent task units. |
-| `-PartitionThreshold` | `128m` | Upper memory-load threshold of one LAHilbert partition; `-PartitionSize` remains an alias. |
-| `-PartitionSafetyFraction` | `0.8` | Safety coefficient used by LAHilbert resource-derived memory calculations. |
+| `-PartitionThreshold` | `128m` (stable), automatic (engineering) | Upper load threshold per partition. `-PartitionSize` is an alias. |
+| `-PartitionSafetyFraction` | `0.8` | Safety factor for the engineering per-core budget and the LAHilbert resource estimate. |
 | `-ComplexityMode` | `exact-binary` | Binary metadata detail retained in partition profiles. |
 | `-PartitionIntensityMode` | `ci-hybrid` | Task-unit intensity metric. |
 | `-PartitionIntensityCiAlpha` | `0.6` | Feature-count weight in the CI hybrid metric. |
@@ -238,7 +238,7 @@ $overlay = @{
     ResultNamespace = 'parcels-zones-v1'
     Operation = 'Intersection'
     PartitionStrategy = 'Quadtree'
-    PartitionThreshold = '256m'
+    PartitionSafetyFraction = 0.8
     InitialOrderBase = 2
     SplitMode = 'both'
     SplitThreshold = 2048
@@ -293,7 +293,8 @@ operations can be registered in `OverlayConfig.pairOperations`.
 
 | Option | Engineering behavior |
 | --- | --- |
-| `-PartitionThreshold` | Defaults to `128m`. Accepts positive sizes such as `256m`. Job and dispatch budgets cap the effective limit shown at startup. |
+| `-PartitionThreshold` | Defaults to 70% of the per-core budget. Explicit sizes must be positive and strictly below that budget. |
+| `-PartitionSafetyFraction` | Defaults to `0.8`. Accepts values greater than zero and at most `1`, e.g. `0.7`. |
 | `-InitialOrderBase` | Defaults to `2` for a finer grid. Select `4` to start with fewer cells. |
 | `-InitialOrder` | `auto` uses the ceiling of the base-2 or base-4 logarithm of the estimated number of partitions. Order n requests a 2ⁿ by 2ⁿ grid. If floating-point rounding makes adjacent boundaries coincide, LMSJ halves the cell count on that axis until the boundaries are distinct or only one cell remains. Set `0` to start with one cell. |
 | `-MaxInitialOrder`, `-MaxInitialCells` | Default initial caps of `8` and `65536`. Refinement continues for overloaded cells. |
@@ -303,10 +304,34 @@ operations can be registered in `OverlayConfig.pairOperations`.
 | `-PrePartitionSplitMaxDepth`, `-PrePartitionSplitMaxFragments` | Limit each split invocation to depth 8 and 512 fragments by default. |
 | `-WorkingSetMode` | `auto` and `disk-hybrid` persist distributed intermediates on Spark local disks. `memory` uses serialized memory with disk spill. |
 
+#### Choosing the partition threshold
+
+For all four engineering strategies, the dispatch window is the total worker
+heap times `-PartitionSafetyFraction` times `spark.memory.fraction` (default
+`0.6`). Divide the window by the total worker core count and round down to
+whole bytes to get the per-core budget. Local mode uses one driver heap and
+the worker threads in the running Spark master. Standalone uses the executor
+heap, cores and instance count. The storage fraction is not applied again.
+
+Start with **60–80% of the per-core budget**. Omit `-PartitionThreshold` to
+use 70%. Values outside this range are accepted if positive and strictly
+below the per-core budget. Equality or excess stops the run before partitioning.
+The effective threshold also respects any smaller job or dispatch limit.
+`-JobMemoryBudgetRatio` applies to job packing only. An explicit
+`sj.execution.job.memoryBudget` caps both jobs and dispatch within the window.
+
+For example, two 2 GiB executors with six cores each give a per-core budget
+of 163.84 MiB at safety 0.8. The default is about 114.69 MiB. To set a
+threshold explicitly on this cluster, use `-PartitionThreshold 128m`.
+With `-PartitionSafetyFraction 0.7` the budget becomes 143.36 MiB and
+`-PartitionThreshold 100m` is within the recommended range. A 256 MiB
+threshold requires a per-core budget greater than 256 MiB.
+
 Quadtree, KDTree, RTree and LAHilbert use the same rule after initial routing.
 An effective cell splits only when its combined left and right estimated load
 exceeds the effective byte threshold. Equality fits. Every routed copy counts
 its WKB length, estimated geometry heap and 96 bytes of record overhead.
+Direct PostGIS writes also count the source key and attributes.
 Feature counts contribute to CI scoring. The R-tree directory fanout controls
 lookups only. Neither sets a limit on the number of features in a leaf.
 The driver checks the final profiles and reports `maxLeafBytes` and
@@ -341,8 +366,8 @@ maximum of the common extent. RTree stores each left fragment in one
 anchor group and routes right fragments to matching groups. When a cell
 splits into ID batches, each pair belongs to one batch.
 
-Each hit goes directly to the attribute joins without a global shuffle
-to deduplicate fragment pairs. Distinct fragment pairs keep separate rows
+Each hit keeps its source association without a global shuffle to
+deduplicate fragment pairs. Distinct fragment pairs keep separate rows
 even when their source IDs or result geometries coincide. The count-only
 `Intersects` operation still counts distinct source pairs.
 
@@ -386,7 +411,28 @@ anti join. A full replay produces an empty delta. For subsequent runs, include
 all prior batches in the reference dataset. Serialize writers for the same
 snapshot because concurrent file jobs can read the same set of existing IDs.
 
-For **PostGIS**, prepare a table in a database with the extension enabled.
+### Configure a deployment
+
+Use a separate copy of [`config/`](config/) on the submission host. Pass its
+directory with `-ConfigDir` (PowerShell) or `--config-dir` (Java). Without
+this option the existing launch defaults apply, including Parquet output.
+The example directory opts into PostGIS. Edit the deployment copy before use.
+
+| File | Settings |
+| --- | --- |
+| [resources.properties](config/resources.properties) | Spark heap sizes, cores, executor count, memory fraction and parallelism. |
+| [algorithm.properties](config/algorithm.properties) | Partition and job budgets, scheduling, overlay operation, split policy and filtering. |
+| [postgis.properties](config/postgis.properties) | Destination, ID fields, optional database endpoint and user, transaction limits and write mode. |
+
+Use UTF-8, one `key=value` per line. Lines starting with `#` are comments.
+The files load in the order above. Explicit application arguments override
+file values. Omit the optional PostGIS file for a file-only deployment and
+supply an output path. Keep private deployment copies outside this repository.
+
+### Write to PostGIS
+
+Create the target table in a database with PostGIS enabled. Substitute your
+schema and table for `public.overlay` in both the DDL and the configuration.
 
 ```sql
 CREATE TABLE public.overlay (
@@ -414,20 +460,107 @@ ALTER TABLE public.overlay
     ADD COLUMN IF NOT EXISTS right_fragment_id text;
 ```
 
-Set `LMSJ_PG_URL` (e.g. `jdbc:postgresql://db:5432/gis`), `LMSJ_PG_USER`
-and `LMSJ_PG_PASSWORD` in the executor environment, or in the launching
-shell for local mode. Use a lowercase `schema.table` and provide the PostgreSQL
-JDBC driver if it is absent from the executor classpath.
+Set `LMSJ_PG_PASSWORD` through your deployment's secret manager or worker
+environment. In local mode the launching shell supplies it. In standalone
+mode the executor processes need access to it. Do not put passwords in
+properties, the command line or a JDBC URL.
+
+Use one of these endpoint configurations on the target deployment.
+
+- Set `postgis-host` and `postgis-database` together. Optionally set
+  `postgis-port` (default 5432) and `postgis-user`.
+- Leave the host, database and port unset to use `LMSJ_PG_URL` on each worker.
+  This also supports JDBC options such as TLS. The worker's `LMSJ_PG_USER`
+  supplies the username when `postgis-user` is omitted. All executors must use
+  the same target.
+
+Use lowercase `schema.table` for `output-path`. A worker checks that the
+table exists before the scan. Writers check the database name. Completion
+reports the database, table, emitted row count and SRID, for example
+`Overlay output: postgis database=gis table=public.overlay rows=42 srid=4326`.
+
+| PowerShell | Configuration key or Java flag without `--` | Default |
+| --- | --- | --- |
+| `-PostgisHost`, `-PostgisPort` | `postgis-host`, `postgis-port` | Worker URL or explicit host with port 5432 |
+| `-PostgisDatabase`, `-PostgisUser` | `postgis-database`, `postgis-user` | Worker settings |
+| `-PostgisTable` (alias for `-OutputPath`) | `output-path` | Required |
+| `-PostgisWriteMode` | `postgis-write-mode` | `partition` |
+| `-PostgisBatchRows` | `postgis-batch-rows` | 500 |
+| `-PostgisBatchBytes` | `postgis-batch-bytes` | `2m` (2 MiB) |
+| `-PostgisConnectionsPerExecutor` | `postgis-connections-per-executor` | 1 |
+
+In PowerShell, use the sample inputs defined in the Parquet section, with
+a local copy of the configuration and the PostgreSQL JDBC driver.
 
 ```powershell
-.\scripts\run_full_pipeline.ps1 @overlay -OutputFormat PostGIS `
-    -OutputPath public.overlay -JdbcJar 'D:\drivers\postgresql.jar'
+.\scripts\run_full_pipeline.ps1 -ConfigDir 'D:\deploy\lmsj' `
+    -LeftPath $overlay.LeftPath -RightPath $overlay.RightPath `
+    -Format 'wkt(geometry)' -SkipHeader -JdbcJar 'D:\drivers\postgresql.jar' `
+    -PostgisHost db.example.org -PostgisPort 5432 -PostgisDatabase gis `
+    -PostgisUser overlay_writer -PostgisTable public.overlay `
+    -PostgisBatchRows 500 -PostgisBatchBytes 2m -PostgisConnectionsPerExecutor 2
 ```
 
-Each nonempty partition uses a JDBC connection. Batches of up to 500 rows
-commit independently using `ST_GeomFromWKB` and `ON CONFLICT (result_id) DO
-NOTHING`. Retry with the same keys after a partial failure. The reported row
-count includes rows skipped by PostgreSQL.
+On Linux with Spark standalone, use the same files. Supply the master and
+input paths for your environment. Pass the Spark resource settings to
+`spark-submit` as well so they apply before the driver starts. Set total
+executor cores to the configured instance count times the cores per executor.
+
+```bash
+cfg=/etc/lmsj
+spark-submit --class cn.edu.whu.spatialJoin.examples.FullPipelineExample \
+  --master "$SPARK_MASTER" --properties-file "$cfg/resources.properties" \
+  --total-executor-cores 12 --jars "$POSTGRES_JDBC_JAR" \
+  target/LMSJ-1.0-SNAPSHOT.jar --mode=standalone --master="$SPARK_MASTER" \
+  --config-dir="$cfg" --left="$LEFT_PATH" --right="$RIGHT_PATH" \
+  '--format=wkt(geometry)' --skipheader=true --output-path=public.overlay
+```
+
+**Partition mode** encodes and writes results within each scheduled spatial
+partition. It carries the source keys and JSON attributes with routed pieces.
+Their estimated memory is included in the partition load. This path avoids
+caching hits, joining attributes twice and counting the entire output before
+the first write. **Deferred mode** keeps those steps and writes the resulting
+DataFrame. It can reduce replication of large source attributes.
+
+Both modes share a connection limit per executor JVM across concurrent
+jobs. Empty partitions open no write connection. Slow commits block the
+writer. Allow enough PostgreSQL connections for the number of executors
+times the per-executor limit, plus other applications.
+
+The writer commits when the row limit is reached, before adding a row
+that would exceed the byte limit, or at the end of a partition. Payload
+size includes WKB, UTF-8 text including JSON, and the four-byte SRID.
+Protocol and JVM overhead are additional. A single oversized row is
+committed alone. Use smaller batches to reduce buffered data.
+
+Batches commit independently. Readers may see a partial snapshot while a
+run is active or after failure. Retry with the same stable IDs, input snapshot,
+namespace, split settings and destination. `ON CONFLICT (result_id) DO NOTHING`
+keeps committed rows. The reported count includes replayed rows skipped by
+PostgreSQL. Publish a snapshot only after the full run succeeds.
+
+### Merge completed intersections
+
+Run [merge_intersections.sql](scripts/merge_intersections.sql) with `psql`
+in the database reported by the writer. Use a completed source table with a
+single input snapshot and split policy, and choose a fresh target name.
+
+```bash
+psql -X -h "$PGHOST" -p "$PGPORT" -U "$PGUSER" -d "$PGDATABASE" \
+  -v source_schema=public -v source_table=overlay \
+  -v target_schema=public -v target_table=overlay_intersections \
+  -v low_memory=false -f scripts/merge_intersections.sql
+```
+
+The script creates a new table with one row per original pair, attributes,
+nonempty fragment count, merged geometry and a GiST index. It leaves the
+source intact and refuses to overwrite an existing target. It skips empty
+geometries, missing pair IDs and non-intersection operations. The default
+uses [ST_Union](https://postgis.net/docs/ST_Union.html). Use `low_memory=true`
+to trade CPU time for lower aggregation memory with
+[ST_MemUnion](https://postgis.net/docs/ST_MemUnion.html). The script reports
+the database and target table after committing.
 
 To add GeoJSON, Shapefile or another database, implement
 `cn.edu.whu.spatialJoin.io.OverlaySink` with `format` and

@@ -8,6 +8,8 @@ param(
     [Parameter(Mandatory = $true)]
     [string]$RightPath,
 
+    [string]$ConfigDir,
+    [double]$SparkMemoryFraction = 0.6,
     [string]$Format = 'auto',
     [string]$LeftFormat = '',
     [string]$RightFormat = '',
@@ -37,6 +39,7 @@ param(
     [ValidateSet('before', 'during', 'both', 'off')]
     [string]$SplitMode = 'before',
     [int]$ComputeSplitThreshold,
+    [Alias('PostgisTable')]
     [string]$OutputPath,
     [string]$OutputFormat = 'Parquet',
     [string]$LeftId,
@@ -48,6 +51,18 @@ param(
     [int]$OutputDimension = -1,
     [switch]$KeepEmptyGeometry,
     [string]$JdbcJar,
+    [string]$PostgisHost,
+    [ValidateRange(1, 65535)]
+    [int]$PostgisPort = 5432,
+    [string]$PostgisDatabase,
+    [string]$PostgisUser,
+    [ValidateSet('partition', 'deferred')]
+    [string]$PostgisWriteMode = 'partition',
+    [ValidateRange(1, 2147483647)]
+    [int]$PostgisBatchRows = 500,
+    [string]$PostgisBatchBytes = '2m',
+    [ValidateRange(1, 2147483647)]
+    [int]$PostgisConnectionsPerExecutor = 1,
     [double]$PartitionSafetyFraction = 0.8,
     [ValidateSet('exact-binary', 'balanced', 'fast')]
     [string]$ComplexityMode = 'exact-binary',
@@ -88,9 +103,50 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+if ($ConfigDir) {
+    # Bind file values through this script's typed parameters and validation rules.
+    $keys = @{
+        'spark.driver.memory'='DriverMemory'; 'spark.executor.memory'='ExecutorMemory'
+        'spark.executor.instances'='ExecutorInstances'; 'spark.executor.cores'='ExecutorCores'
+        'spark.memory.fraction'='SparkMemoryFraction'; 'spark.default.parallelism'='DefaultParallelism'
+        'spark.sql.shuffle.partitions'='ShufflePartitions'; 'spark.scheduler.mode'='SchedulerMode'
+        'spark.locality.wait'='LocalityWait'; 'lahilbert.memory.safetyFraction'='PartitionSafetyFraction'
+        'partition-size'='PartitionThreshold'; 'sj.execution.maxPartitionsPerJob'='MaxPartitionsPerJob'
+        'sj.execution.job.memoryBudgetRatio'='JobMemoryBudgetRatio'
+        'sj.execution.partitionIntensity.ciAlpha'='PartitionIntensityCiAlpha'
+    }
+    foreach ($key in @('execution-mode','thread-pool-size','max-concurrent-jobs',
+        'operation','partition-strategy','initial-order-base','initial-order','max-initial-order',
+        'max-initial-cells','split-mode','split-threshold','compute-split-threshold','output-dimension',
+        'keep-empty-geometry','output-format','output-path','left-id','right-id','result-namespace',
+        'srid','postgis-host','postgis-port','postgis-database','postgis-user','postgis-write-mode',
+        'postgis-batch-rows','postgis-batch-bytes','postgis-connections-per-executor')) {
+        $keys[$key] = $key.Replace('-', '')
+    }
+    $keys['working-set'] = 'WorkingSetMode'
+    $settings = @{}
+    foreach ($name in @('resources.properties','algorithm.properties','postgis.properties')) {
+        $file = Join-Path $ConfigDir $name
+        if ($name -eq 'postgis.properties' -and !(Test-Path -LiteralPath $file)) { continue }
+        foreach ($line in (Get-Content -LiteralPath $file -Encoding UTF8)) {
+            if (!$line.Trim() -or $line.Trim().StartsWith('#')) { continue }
+            $key, $value = $line -split '=', 2
+            $paramName = $keys[$key.Trim()]
+            if (!$paramName -or [string]::IsNullOrWhiteSpace($value)) { throw "Invalid option '$key' in $file" }
+            $settings[$paramName] = if ($paramName -eq 'KeepEmptyGeometry') { [bool]::Parse($value) } else { $value.Trim() }
+        }
+    }
+    foreach ($key in $PSBoundParameters.Keys) {
+        if ($key -ne 'ConfigDir') { $settings[$key] = $PSBoundParameters[$key] }
+    }
+    & $PSCommandPath @settings
+    return
+}
 $engineeringKeys = @('Operation','PartitionStrategy','InitialOrderBase','InitialOrder','MaxInitialOrder',
     'MaxInitialCells','SplitMode','ComputeSplitThreshold','OutputPath','OutputFormat','LeftId','RightId',
-    'ResultNamespace','ExistingResults','Srid','OutputDimension','KeepEmptyGeometry','JdbcJar')
+    'ResultNamespace','ExistingResults','Srid','OutputDimension','KeepEmptyGeometry','JdbcJar',
+    'PostgisHost','PostgisPort','PostgisDatabase','PostgisUser','PostgisWriteMode',
+    'PostgisBatchRows','PostgisBatchBytes','PostgisConnectionsPerExecutor')
 $engineering = $false
 foreach ($key in $engineeringKeys) {
     if ($PSBoundParameters.ContainsKey($key)) { $engineering = $true }
@@ -167,6 +223,9 @@ $submitArgs = @(
     '--conf', "spark.locality.wait=$LocalityWait"
 )
 
+if ($PSBoundParameters.ContainsKey('SparkMemoryFraction')) {
+    $submitArgs += @('--conf', "spark.memory.fraction=$SparkMemoryFraction")
+}
 if ($JdbcJar) {
     $submitArgs += @('--jars', $JdbcJar)
 }
@@ -192,8 +251,6 @@ $appArgs = @(
     "--right=$RightPath",
     "--left-format=$LeftFormat",
     "--right-format=$RightFormat",
-    "--partition-size=$PartitionThreshold",
-    "--lahilbert.partition.bytes=$PartitionThreshold",
     "--lahilbert.memory.safetyFraction=$PartitionSafetyFraction",
     "--sj.execution.complexity.mode=$ComplexityMode",
     "--sj.execution.partitionIntensityMode=$PartitionIntensityMode",
@@ -234,7 +291,14 @@ $appArgs = @(
     "--log-level=$LogLevel"
 )
 
+if ($PSBoundParameters.ContainsKey('SparkMemoryFraction')) {
+    $appArgs += "--spark.memory.fraction=$SparkMemoryFraction"
+}
+if (!$engineering -or $PSBoundParameters.ContainsKey('PartitionThreshold')) {
+    $appArgs += @("--partition-size=$PartitionThreshold", "--lahilbert.partition.bytes=$PartitionThreshold")
+}
 if ($engineering) {
+    if ($Mode -eq 'Local') { $appArgs += "--local-threads=$LocalThreads" }
     $appArgs += @(
         "--operation=$Operation", "--partition-strategy=$PartitionStrategy",
         "--initial-order-base=$InitialOrderBase", "--initial-order=$InitialOrder",
@@ -243,6 +307,15 @@ if ($engineering) {
         "--keep-empty-geometry=$($KeepEmptyGeometry.IsPresent.ToString().ToLowerInvariant())"
     )
     if ($OutputPath) { $appArgs += "--output-path=$OutputPath" }
+    if ($OutputFormat -eq 'PostGIS') {
+        if ($PostgisHost -or $PostgisDatabase -or $PSBoundParameters.ContainsKey('PostgisPort')) {
+            if (!$PostgisHost -or !$PostgisDatabase) { throw 'Provide both -PostgisHost and -PostgisDatabase.' }
+            $appArgs += @("--postgis-host=$PostgisHost", "--postgis-port=$PostgisPort", "--postgis-database=$PostgisDatabase")
+        }
+        if ($PostgisUser) { $appArgs += "--postgis-user=$PostgisUser" }
+        $appArgs += @("--postgis-write-mode=$PostgisWriteMode", "--postgis-batch-rows=$PostgisBatchRows",
+            "--postgis-batch-bytes=$PostgisBatchBytes", "--postgis-connections-per-executor=$PostgisConnectionsPerExecutor")
+    }
     if ($LeftId) { $appArgs += "--left-id=$LeftId" }
     if ($RightId) { $appArgs += "--right-id=$RightId" }
     if ($ResultNamespace) { $appArgs += "--result-namespace=$ResultNamespace" }

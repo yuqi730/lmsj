@@ -1,6 +1,7 @@
 package cn.edu.whu.spatialJoin.operator
 
-import cn.edu.whu.spatialJoin.common.SpatialJoinConstants
+import cn.edu.whu.spatialJoin.common.{SpatialJoinConstants, SpatialJoinOptions}
+import cn.edu.whu.spatialJoin.execution.JobPlanner
 import org.apache.spark.storage.StorageLevel
 import org.locationtech.jts.operation.overlayng.OverlayNG
 
@@ -34,8 +35,26 @@ private[operator] object OverlayConfig {
     "difference" -> OverlayNG.DIFFERENCE,
     "symmetric-difference" -> OverlayNG.SYMDIFFERENCE)
 
-  def apply(op: SpatialJoinOperator): OverlayConfig = {
-    val o = op.getOptions
+  private def partitionThreshold(o: SpatialJoinOptions, planner: JobPlanner): Long = {
+    val perCore = JobPlanner.overlayPartitionBudgetBytes(o)
+    require(perCore > 1, "Per-core budget must exceed one byte. Check memory, cores and safety fraction.")
+    val low = math.ceil(perCore * 0.6).toLong
+    val high = (perCore * 0.8).toLong
+    val recommended = s"Recommended range (60-80% of per-core budget): $low to $high bytes."
+    val requested = Seq("partition-size", SpatialJoinConstants.LAHilbert.PARTITION_BYTES)
+      .find(o.contains).map(k => o.getSizeAsBytes(k, 0L))
+    val bytes = requested.getOrElse((perCore * 0.7).toLong)
+    require(bytes > 0 && bytes < perCore,
+      s"Partition threshold $bytes must be positive and strictly below $perCore bytes. $recommended")
+    if (requested.isDefined && (bytes < low || bytes > high))
+      println(s"Partition threshold $bytes bytes is outside the recommended range, but below the budget.")
+    val effective = math.min(bytes, math.min(planner.getJobMemoryBudgetBytes, planner.getDispatchLoadBudgetBytes))
+    println(s"Partition budget: perCoreBytes=$perCore requested=${requested.map(_.toString).getOrElse("auto")} " +
+      s"effectiveBytes=$effective. $recommended")
+    effective
+  }
+
+  def apply(op: SpatialJoinOperator, o: SpatialJoinOptions, planner: JobPlanner): OverlayConfig = {
     def key(name: String, default: String): String =
       o.getString(name, default).trim.toLowerCase(Locale.ROOT)
     val operation = key("operation", "intersects")
@@ -49,8 +68,6 @@ private[operator] object OverlayConfig {
     val split = key("split-mode", if (op.isPrePartitionSplitEnabled) "before" else "off")
     val before = o.getInt("split-threshold", op.getSimplificationThreshold)
     val during = o.getInt("compute-split-threshold", before)
-    val bytes = o.getSizeAsBytes("partition-size",
-      o.getSizeAsBytes(SpatialJoinConstants.LAHilbert.PARTITION_BYTES, "128m"))
     val dim = o.getInt("output-dimension", -1)
     val srid = o.get("srid").map(_.toInt)
     require(operation != "union" && operation != "dissolve-union",
@@ -65,21 +82,19 @@ private[operator] object OverlayConfig {
       op.getPrePartitionSplitMaxDepth >= 0, "Invalid geometry split limits")
     require(base == 2 || base == 4, "initial-order-base must be 2 or 4")
     require(maxOrder >= 0 && maxOrder <= 15 && cap > 0 && maxDepth >= -1, "Invalid partition limits")
-    require(bytes > 0 && srid.forall(_ >= 0) && dim >= -1 && dim <= 2, "Invalid size, SRID or dimension")
+    require(srid.forall(_ >= 0) && dim >= -1 && dim <= 2, "Invalid SRID or dimension")
     require(op.getPartitionIntensityMode == "ci-hybrid", "Engineering mode requires ci-hybrid")
     val storage = op.getWorkingSetMode match {
       case "memory" => StorageLevel.MEMORY_AND_DISK_SER
       case "disk-hybrid" | "auto" => StorageLevel.DISK_ONLY
       case mode => throw new IllegalArgumentException(s"Unknown working set: $mode")
     }
-    val planner = op.createJobPlanner()
-    val budget = math.min(planner.getJobMemoryBudgetBytes, planner.getDispatchLoadBudgetBytes)
-    val config = OverlayConfig(operation, strategy, math.min(bytes, budget), base,
+    val config = OverlayConfig(operation, strategy, partitionThreshold(o, planner), base,
       if (order == "auto") None else Some(order.toInt), maxOrder, cap, maxDepth,
       split, before, during, op.getPrePartitionSplitMaxFragments, op.getPrePartitionSplitMaxDepth,
       o.getBoolean("keep-empty-geometry", false), dim, srid, path, key("output-format", "parquet"), storage)
     config.order(0)
-    println(s"Engineering: $operation $strategy threshold=$bytes effective=${config.threshold} " +
+    println(s"Engineering: $operation $strategy effective=${config.threshold} " +
       s"base=$base split=$split before=$before during=$during storage=$storage")
     config
   }

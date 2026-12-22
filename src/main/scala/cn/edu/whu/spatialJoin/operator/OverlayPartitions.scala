@@ -15,7 +15,7 @@ import scala.collection.mutable.ArrayBuffer
 /** Only occupied cell statistics are collected. Full records remain on the executors. */
 private[operator] object OverlayPartitions {
   case class Piece(left: Boolean, oid: Long, fragment: Int, bounds: Envelope,
-                   bytes: Long, vertices: Int, wkb: Array[Byte])
+                   bytes: Long, vertices: Int, wkb: Array[Byte], origin: OverlayGeometry.Origin = null)
   case class Layout(profiles: Array[PartProfile], records: RDD[(Int, Piece)])
   final class Cache(cfg: OverlayConfig) extends AutoCloseable {
     private val release = ArrayBuffer.empty[() => Unit]

@@ -1,8 +1,9 @@
 package cn.edu.whu.spatialJoin.operator
 
-import cn.edu.whu.spatialJoin.execution.{JobExecutionResult, JobGroup, JobQueueExecutionPlan}
+import cn.edu.whu.spatialJoin.common.SpatialJoinConstants.SparkDefaults
+import cn.edu.whu.spatialJoin.execution.{JobExecutionResult, JobGroup, JobPlanner, JobQueueExecutionPlan}
 import cn.edu.whu.spatialJoin.geom.IFeature
-import cn.edu.whu.spatialJoin.io.OverlaySink
+import cn.edu.whu.spatialJoin.io.{OverlaySink, PostgisSink}
 import cn.edu.whu.spatialJoin.operator.OverlayGeometry._
 import cn.edu.whu.spatialJoin.operator.OverlayPartitions.{Cache, Layout}
 import com.fasterxml.jackson.databind.ObjectMapper
@@ -69,9 +70,9 @@ object OverlayExecution {
   }
 
   private def schedule(op: SpatialJoinOperator, cfg: OverlayConfig, layout: Layout, domain: Envelope,
-                       cache: Cache): (JobQueueExecutionPlan, java.util.List[JobExecutionResult], RDD[Hit]) = {
+                       cache: Cache, planner: JobPlanner, direct: Option[PostgisSink],
+                       namespace: String, srid: Int): (JobQueueExecutionPlan, java.util.List[JobExecutionResult], RDD[Hit]) = {
     val profiles = op.scorePartitionProfiles(layout.profiles.toList.asJava)
-    val planner = op.createJobPlanner()
     val plan = planner.buildJobPlan(profiles)
     val sc = layout.records.context
     if (profiles.isEmpty)
@@ -80,14 +81,22 @@ object OverlayExecution {
       val e = profile.getEnvelope
       new Envelope(e.getMinCoord(0), e.getMaxCoord(0), e.getMinCoord(1), e.getMaxCoord(1))
     })
-    val hits = cache.keep(layout.records.mapPartitionsWithIndex { (id, it) =>
+    val scanned = layout.records.mapPartitionsWithIndex { (id, it) =>
       scan(it, boxes.value(id), domain, cfg)
-    })
+    }
+    // A direct sink consumes each scheduled partition once, inside runJob.
+    val hits = if (direct.isDefined) scanned else cache.keep(scanned)
+    val consume: Iterator[Hit] => Long = it => direct match {
+      case None => it.foldLeft(0L)((n, _) => n + 1L)
+      case Some(pg) =>
+        val outputs = it.map { case Hit(a, b, g) => Output(a.origin, b.origin, g, a.label, b.label) }
+        pg.writePartition(encode(outputs, cfg, namespace, srid), schema, cfg.output)
+    }
     def runJob(group: JobGroup): JobExecutionResult = {
       val ids = group.getPartitionIds
       sc.setJobGroup(s"overlay-${group.getJobId}", "LMSJ " + cfg.operation, interruptOnCancel = true)
       try {
-        val counts = sc.runJob(hits, (it: Iterator[Hit]) => it.foldLeft(0L)((n, _) => n + 1L), ids.toSeq)
+        val counts = sc.runJob(hits, consume, ids.toSeq)
         new JobExecutionResult(group.getJobId, group.getComplexityType, ids,
           ids.map(i => profiles.get(i).getLeftFeatureCount).sum,
           ids.map(i => profiles.get(i).getRightFeatureCount).sum,
@@ -125,39 +134,48 @@ object OverlayExecution {
     StructField("source_pair_id", StringType, nullable = false),
     StructField("left_fragment_id", StringType), StructField("right_fragment_id", StringType)))
 
-  private def rows(output: RDD[Output], cfg: OverlayConfig, namespace: String, srid: Int): RDD[Row] =
-    output.mapPartitions { records =>
-      val writer = new WKBWriter(2)
-      val hash = MessageDigest.getInstance("SHA-256")
-      val hex = (0 until 256).map(i => f"$i%02x").toArray
-      def digest(key: String): String =
-        hash.digest(key.getBytes(StandardCharsets.UTF_8)).iterator.map(b => hex(b & 255)).mkString
-      val splitPolicy = Seq(cfg.split, cfg.before, cfg.during, cfg.splitDepth, cfg.maxFragments).mkString(":")
-      records.flatMap { rec =>
-        val geometry = dimension(rec.geometry, cfg.dimension)
-        if (geometry.isEmpty && !cfg.keepEmpty) Iterator.empty
-        else {
-          val left = rec.left.key
-          val right = rec.right.key
-          // Length prefixes disambiguate IDs that contain separators.
-          val key = Seq(namespace, cfg.operation, srid.toString, cfg.dimension.toString, left, right)
-            .map(s => s.length.toString + ":" + s).mkString
-          // Keep the original pair key stable across split policies. A fragment
-          // row additionally identifies the two pieces, never a Spark task.
-          val sourceId = digest(key)
-          val id = if (rec.leftFragment == null && rec.rightFragment == null) sourceId
-                   else digest(s"$sourceId:$splitPolicy:${rec.leftFragment}:${rec.rightFragment}")
-          val g = if (geometry.isEmpty) geometry.getFactory.createGeometryCollection() else geometry
-          Iterator.single(Row(id, cfg.operation, left, right, rec.left.attributes,
-            rec.right.attributes, srid, geometry.isEmpty, writer.write(g),
-            sourceId, rec.leftFragment, rec.rightFragment))
-        }
+  private def encode(records: Iterator[Output], cfg: OverlayConfig, namespace: String, srid: Int): Iterator[Row] = {
+    val writer = new WKBWriter(2)
+    val hash = MessageDigest.getInstance("SHA-256")
+    val hex = (0 until 256).map(i => f"$i%02x").toArray
+    def digest(key: String): String =
+      hash.digest(key.getBytes(StandardCharsets.UTF_8)).iterator.map(b => hex(b & 255)).mkString
+    val splitPolicy = Seq(cfg.split, cfg.before, cfg.during, cfg.splitDepth, cfg.maxFragments).mkString(":")
+    records.flatMap { rec =>
+      val geometry = dimension(rec.geometry, cfg.dimension)
+      if (geometry.isEmpty && !cfg.keepEmpty) Iterator.empty
+      else {
+        val left = rec.left.key
+        val right = rec.right.key
+        // Length prefixes disambiguate IDs that contain separators.
+        val key = Seq(namespace, cfg.operation, srid.toString, cfg.dimension.toString, left, right)
+          .map(s => s.length.toString + ":" + s).mkString
+        // Keep the original pair key stable across split policies. A fragment
+        // row additionally identifies the two pieces, never a Spark task.
+        val sourceId = digest(key)
+        val id = if (rec.leftFragment == null && rec.rightFragment == null) sourceId
+                 else digest(s"$sourceId:$splitPolicy:${rec.leftFragment}:${rec.rightFragment}")
+        val g = if (geometry.isEmpty) geometry.getFactory.createGeometryCollection() else geometry
+        Iterator.single(Row(id, cfg.operation, left, right, rec.left.attributes,
+          rec.right.attributes, srid, geometry.isEmpty, writer.write(g),
+          sourceId, rec.leftFragment, rec.rightFragment))
       }
     }
+  }
 
   def run(op: SpatialJoinOperator, sc: JavaSparkContext): SpatialJoinResult = {
-    val cfg = OverlayConfig(op)
+    // Use the running Spark context for both partition limits and job scheduling.
     val options = op.getOptions
+    val conf = sc.getConf
+    options.set("spark.master", sc.master)
+    Seq(SparkDefaults.DRIVER_MEMORY_KEY, SparkDefaults.EXECUTOR_MEMORY_KEY, SparkDefaults.EXECUTOR_CORES_KEY,
+      SparkDefaults.EXECUTOR_INSTANCES_KEY, SparkDefaults.MEMORY_FRACTION_KEY).foreach { key =>
+      conf.getOption(key).foreach(value => options.set(key, value))
+    }
+    if (sc.isLocal && !options.contains(SparkDefaults.DRIVER_MEMORY_KEY))
+      options.setLong(SparkDefaults.DRIVER_MEMORY_KEY, Runtime.getRuntime.maxMemory())
+    val planner = JobPlanner.fromOptions(options)
+    val cfg = OverlayConfig(op, options, planner)
     val leftId = options.get("left-id").filter(_.nonEmpty)
     val rightId = options.get("right-id").filter(_.nonEmpty)
     val snapshot = options.getString("result-namespace", op.getLeftInputPath.length.toString + ":" + op.getLeftInputPath + op.getRightInputPath)
@@ -169,7 +187,15 @@ object OverlayExecution {
       "--existing-results requires Parquet geometry output")
     require((cfg.format != "postgis" && existing.isEmpty) || (leftId.isDefined && rightId.isDefined),
       "Cross-run deduplication requires --left-id and --right-id for stable replay")
-    val sink = if (cfg.operation == "intersects") None else Some(OverlaySink.resolve(cfg.format))
+    val sink: Option[OverlaySink] = if (cfg.operation == "intersects") None
+    else if (cfg.format == "postgis") {
+      val pg = PostgisSink.fromOptions(options)
+      val table = cfg.output
+      val database = sc.sc.parallelize(Seq(0), 1).map(_ => pg.checkDestination(table)).first()
+      Some(pg.copy(database = Some(database)))
+    } else Some(OverlaySink.resolve(cfg.format))
+    val direct = sink.collect { case pg: PostgisSink if pg.partitioned => pg }
+    val carryOrigins = direct.isDefined
     val cache = new Cache(cfg)
     try {
       val includeAttrs = cfg.overlayCode.isDefined
@@ -184,7 +210,7 @@ object OverlayExecution {
       def pieces(layer: Layer, leftSide: Boolean) = layer.mapPartitions { records =>
         val writer = new WKBWriter(2)
         records.filter(_._2.geometry.getEnvelopeInternal.intersects(domain)).flatMap {
-          case (id, src) => prepare(leftSide, id, src.geometry, cfg, writer)
+          case (id, src) => prepare(leftSide, id, src.geometry, cfg, writer, if (carryOrigins) src.origin else null)
         }
       }
       val layout = if (domain.isNull)
@@ -193,12 +219,13 @@ object OverlayExecution {
         val all = cache.keep(pieces(left, leftSide = true).union(pieces(right, leftSide = false)))
         OverlayPartitions.build(all, domain, Math.addExact(l.bytes, r.bytes), cfg, cache)
       }
-      val (plan, jobs, hits) = schedule(op, cfg, layout, domain, cache)
+      val (plan, jobs, hits) = schedule(op, cfg, layout, domain, cache, planner, direct, namespace, srid)
       val count = sink match {
         case None => hits.map(h => (h.left.oid, h.right.oid)).distinct().count()
+        case Some(_: PostgisSink) if direct.isDefined => jobs.asScala.iterator.map(_.getMatchCount).sum
         case Some(writer) =>
           val session = SparkSession.builder().config(sc.getConf).getOrCreate()
-          val records = rows(attachOrigins(hits, left, right), cfg, namespace, srid)
+          val records = attachOrigins(hits, left, right).mapPartitions(encode(_, cfg, namespace, srid))
           val all = session.createDataFrame(records, schema)
           val fresh = existing match {
             case None => all
@@ -212,8 +239,12 @@ object OverlayExecution {
             writer.write(fresh, cfg.output)
             n
           } finally fresh.unpersist(false)
-          println(s"Overlay output: ${cfg.format} ${cfg.output} rows=$total srid=$srid")
           total
+      }
+      sink.foreach {
+        case pg: PostgisSink =>
+          println(s"Overlay output: postgis database=${pg.database.get} table=${cfg.output} rows=$count srid=$srid")
+        case _ => println(s"Overlay output: ${cfg.format} ${cfg.output} rows=$count srid=$srid")
       }
       SpatialJoinResult.fromPlan(op.getLeftInputPath, op.getRightInputPath,
         op.getLeftInputFormat, op.getRightInputFormat, cfg.operation, "engineering-" + cfg.strategy,

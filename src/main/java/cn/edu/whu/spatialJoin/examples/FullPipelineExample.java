@@ -10,6 +10,12 @@ import scala.Tuple2;
 import scala.collection.Iterator;
 
 import java.io.File;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 import java.util.HashSet;
 import java.util.Locale;
 import java.util.Set;
@@ -100,13 +106,51 @@ public final class FullPipelineExample {
     return sparkConf;
   }
 
+  /** Read deployment defaults on the driver. Command-line options take precedence. */
+  private static String[] withConfigFiles(String[] args) {
+    String directory = SpatialOperator.parseSubmitArgs(args).getString("config-dir", null);
+    if (isBlank(directory))
+      return args;
+    List<String> merged = new ArrayList<>();
+    for (String name : new String[] {"resources.properties", "algorithm.properties", "postgis.properties"}) {
+      Path path = new File(directory, name).toPath();
+      if (name.equals("postgis.properties") && Files.notExists(path))
+        continue;
+      try {
+        for (String raw : Files.readAllLines(path)) {
+          String line = raw.replace("\uFEFF", "").trim();
+          if (line.isEmpty() || line.startsWith("#"))
+            continue;
+          int split = line.indexOf('=');
+          if (split <= 0 || line.substring(split + 1).trim().isEmpty())
+            throw new IllegalArgumentException("Expected key=value in " + path);
+          String key = line.substring(0, split).trim();
+          if (!key.matches("[a-zA-Z][a-zA-Z0-9.-]*") || key.toLowerCase(Locale.ROOT).contains("password"))
+            throw new IllegalArgumentException("Invalid deployment key in " + path);
+          merged.add("--" + key + "=" + line.substring(split + 1).trim());
+        }
+      } catch (IOException error) {
+        throw new IllegalArgumentException("Cannot read " + path, error);
+      }
+    }
+    Collections.addAll(merged, args);
+    return merged.toArray(new String[0]);
+  }
+
   private static SpatialJoinOptions prepareOptions(String[] args) {
+    args = withConfigFiles(args);
     SpatialJoinOptions parsed = SpatialOperator.parseSubmitArgs(args);
     SpatialJoinOptions options = new SpatialJoinOptions(false);
+    Set<String> explicit = explicitOptionNames(args);
+    boolean engineering = explicit.contains("operation") || explicit.contains("partition-strategy");
     applyStableExecutionProfile(options);
+    if (!engineering) {
+      options.set("partition-size", "128m")
+          .set("pcriterion", "size(128m)")
+          .set(SpatialJoinConstants.LAHilbert.PARTITION_BYTES, "128m");
+    }
     overlayExplicitOptions(options, parsed, args);
-    if (options.contains("operation") || options.contains("partition-strategy")) {
-      Set<String> explicit = explicitOptionNames(args);
+    if (engineering) {
       if (!explicit.contains(SpatialJoinConstants.Operator.JOIN_SIMPLIFICATION_THRESHOLD))
         options.set(SpatialJoinConstants.Operator.JOIN_SIMPLIFICATION_THRESHOLD, 1024);
       if (options.contains("split-threshold"))
@@ -142,9 +186,6 @@ public final class FullPipelineExample {
     options
         .set(SpatialJoinConstants.Operator.PARTITIONER_TYPE,
             SpatialJoinConstants.Operator.DEFAULT_PARTITIONER_TYPE)
-        .set("partition-size", "128m")
-        .set("pcriterion", "size(128m)")
-        .set(SpatialJoinConstants.LAHilbert.PARTITION_BYTES, "128m")
         .set(SpatialJoinConstants.LAHilbert.SAFETY_FRACTION, "0.8")
         .set(SpatialJoinConstants.LAHilbert.REFINE_STRATEGY,
             SpatialJoinConstants.LAHilbert.REFINE_STRATEGY_OBJECT_CENTER_OFFSET_AXIS_LOAD)
@@ -291,9 +332,9 @@ public final class FullPipelineExample {
   private static void printExecutionProfile(SpatialJoinOptions options) {
     boolean engineering = options.contains("operation") || options.contains("partition-strategy");
     System.out.println("Execution profile:");
-    System.out.println("  partitionThreshold       : " + options.getString(SpatialJoinConstants.LAHilbert.PARTITION_BYTES));
+    System.out.println("  partitionThreshold       : " + options.getString(SpatialJoinConstants.LAHilbert.PARTITION_BYTES, "auto"));
+    System.out.println("  partitionSafetyFraction  : " + options.getString(SpatialJoinConstants.LAHilbert.SAFETY_FRACTION));
     if (!engineering) {
-      System.out.println("  partitionSafetyFraction  : " + options.getString(SpatialJoinConstants.LAHilbert.SAFETY_FRACTION));
       System.out.println("  prePartitionSplit        : " + options.getString(SpatialJoinConstants.Operator.JOIN_PRE_PARTITION_SPLIT_ENABLED)
           + " (threshold=" + options.getString(SpatialJoinConstants.Operator.JOIN_SIMPLIFICATION_THRESHOLD)
           + ", maxFragments=" + options.getString(SpatialJoinConstants.Operator.JOIN_PRE_PARTITION_SPLIT_MAX_FRAGMENTS)
@@ -355,8 +396,10 @@ public final class FullPipelineExample {
     System.out.println("  --format=<auto|wkt(0)|point(0,1)|geojson|shapefile>");
     System.out.println("  --left-format=<format> --right-format=<format>");
     System.out.println("  --master=spark://host:7077             Required for standalone mode");
+    System.out.println("  --config-dir=<directory>                 Deployment properties on the driver");
     System.out.println("  --local-threads=<*|number>              Default: *");
-    System.out.println("  --partition-size=<32m|128m|1g>          Stable default: 128m");
+    System.out.println("  --partition-size=<32m|128m|1g>          Stable default: 128m. Engineering: 70% of per-core budget");
+    System.out.println("  --lahilbert.memory.safetyFraction=<0..1> Engineering default: 0.8 (must be positive)");
     System.out.println("  --working-set=<auto|memory|disk-hybrid> Stable default: auto");
     System.out.println("  --execution-mode=<concurrent|sequential>");
     System.out.println("  --operation=<intersects|intersection|difference|symmetric-difference>");
@@ -364,6 +407,9 @@ public final class FullPipelineExample {
     System.out.println("  --partition-strategy=<quadtree|kdtree|rtree|lahilbert> --initial-order-base=<2|4>");
     System.out.println("  --split-mode=<before|during|both|off> --split-threshold=1024 --compute-split-threshold=512");
     System.out.println("  --output-path=<path|schema.table> --output-format=<parquet|postgis> --left-id=id --right-id=id");
+    System.out.println("  --postgis-host=<host> --postgis-port=5432 --postgis-database=<db> --postgis-user=<user>");
+    System.out.println("  --postgis-write-mode=<partition|deferred> --postgis-batch-rows=500 --postgis-batch-bytes=2m");
+    System.out.println("  --postgis-connections-per-executor=1    Supply LMSJ_PG_PASSWORD on the workers");
     System.out.println("  --thread-pool-size=<number> --max-concurrent-jobs=<number>");
     System.out.println("Any underlying sj.*, lahilbert.*, pcriterion, or spark.* option can also be supplied.");
   }

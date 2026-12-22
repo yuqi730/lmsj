@@ -14,7 +14,7 @@ private[operator] object OverlayGeometry {
   case class Source(origin: Origin, geometry: Geometry)
   // Each stage numbers actual children from 1. Zero means the stage kept
   // its input intact. The same piece has the same key in every spatial copy.
-  case class Fragment(oid: Long, before: Int, during: Int) {
+  case class Fragment(oid: Long, before: Int, during: Int, origin: Origin = null) {
     def label: String = if (before == 0 && during == 0) null else s"$before.$during"
   }
   case class Hit(left: Fragment, right: Fragment, geometry: Geometry)
@@ -69,13 +69,17 @@ private[operator] object OverlayGeometry {
     parts.iterator
   }
 
-  def prepare(left: Boolean, oid: Long, g: Geometry, cfg: OverlayConfig, writer: WKBWriter): Iterator[Piece] = {
+  def prepare(left: Boolean, oid: Long, g: Geometry, cfg: OverlayConfig, writer: WKBWriter,
+              origin: Origin = null): Iterator[Piece] = {
+    // Direct writes need the original key and attributes in each routed copy.
+    val originBytes = if (origin == null) 0L else
+      128L + 2L * (origin.key.length.toLong + Option(origin.attributes).fold(0)(_.length))
     val parts = if (cfg.split == "before" || cfg.split == "both") fragments(g, cfg.before, cfg)
                 else Iterator.single(g)
     parts.zipWithIndex.map { case (part, index) =>
       val bytes = writer.write(part)
-      val load = IFeature.estimateMaterializedGeometryHeap(part).toLong + bytes.length + 96L
-      Piece(left, oid, if (part eq g) 0 else index + 1, part.getEnvelopeInternal, load, part.getNumPoints, bytes)
+      val load = IFeature.estimateMaterializedGeometryHeap(part).toLong + bytes.length + 96L + originBytes
+      Piece(left, oid, if (part eq g) 0 else index + 1, part.getEnvelopeInternal, load, part.getNumPoints, bytes, origin)
     }
   }
 
@@ -122,7 +126,7 @@ private[operator] object OverlayGeometry {
       val side = if (piece.left) left else right
       items.zipWithIndex.foreach { case (child, index) =>
         val local = if (child eq g) 0 else index + 1
-        side += Item(Fragment(piece.oid, piece.fragment, local), child)
+        side += Item(Fragment(piece.oid, piece.fragment, local, piece.origin), child)
       }
     }
     if (left.isEmpty || right.isEmpty) return Iterator.empty
